@@ -4806,7 +4806,7 @@ fn a_token_is_stored_put_in_force_and_taken_out_again() {
         "adding alone must not put it in force"
     );
 
-    let (out, err, code) = sb.run(&["token", "use", "work"]);
+    let (out, err, code) = sb.run(&["token", "use", "work", "--force"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(flat(&out).contains("'work' is in force"), "{out}");
     let settings = sb.settings().unwrap();
@@ -4841,11 +4841,14 @@ fn a_token_is_stored_put_in_force_and_taken_out_again() {
 fn no_token_command_ever_prints_the_token() {
     let sb = Sandbox::new();
     sb.run(&["save", "work"]);
-    let mut outputs = vec![sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED)];
+    let mut outputs = vec![sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    )];
     for args in [
         vec!["token", "list"],
         vec!["token", "list", "--json"],
-        vec!["token", "use", "work", "--json"],
+        vec!["token", "use", "work", "--force", "--json"],
         vec!["current"],
         vec!["current", "--json"],
         vec!["list", "--json"],
@@ -4874,7 +4877,10 @@ fn no_token_command_ever_prints_the_token() {
 #[test]
 fn renewing_the_token_in_force_puts_the_new_one_in_force() {
     let sb = Sandbox::new();
-    sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED);
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    );
     let renewed = LONG_LIVED.replace("CCCCCCCC", "DDDDDDDD");
     let (out, err, code) = sb.run_stdin(&["token", "add", "work", "--stdin"], &renewed);
     assert_eq!(code, 0, "{out}{err}");
@@ -4891,7 +4897,9 @@ fn renewing_the_token_in_force_puts_the_new_one_in_force() {
 fn a_token_running_out_makes_refresh_ask_for_a_person() {
     let sb = Sandbox::new();
     sb.run_stdin(
-        &["token", "add", "work", "--stdin", "--use", "--days", "10"],
+        &[
+            "token", "add", "work", "--stdin", "--use", "--force", "--days", "10",
+        ],
         LONG_LIVED,
     );
     let (out, err, code) = sb.run(&["refresh"]);
@@ -4917,7 +4925,10 @@ fn a_dead_login_under_a_token_is_not_an_error() {
     let (_, _, code) = sb.run(&["doctor"]);
     assert_eq!(code, 7, "without a token this is an error");
 
-    sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED);
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    );
     let (out, _, code) = sb.run(&["doctor"]);
     assert_eq!(code, 0, "{out}");
     assert!(
@@ -4951,7 +4962,10 @@ fn a_push_target_that_looks_like_an_option_is_refused() {
 fn settings_holding_a_token_are_private() {
     use std::os::unix::fs::PermissionsExt;
     let sb = Sandbox::new();
-    sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED);
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    );
     let mode = std::fs::metadata(sb.path().join(".claude/settings.json"))
         .unwrap()
         .permissions()
@@ -5013,4 +5027,17 @@ fn a_notification_url_is_kept_and_only_its_host_is_shown() {
     let (out, _, code) = sb.run(&["notify", "off"]);
     assert_eq!(code, 0);
     assert!(flat(&out).contains("notices are off"), "{out}");
+}
+
+/// On macOS Claude Code deletes the Keychain login when the variable is set,
+/// so putting a token in force there is a choice made out loud.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_putting_a_token_in_force_needs_force() {
+    let sb = Sandbox::new();
+    sb.run_stdin(&["token", "add", "work", "--stdin"], LONG_LIVED);
+    let (_, err, code) = sb.run(&["token", "use", "work"]);
+    assert_eq!(code, 7, "{err}");
+    assert!(flat(&err).contains("--force"), "{err}");
+    assert!(sb.settings().is_none(), "nothing may be written without it");
 }
