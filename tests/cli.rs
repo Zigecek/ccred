@@ -5041,3 +5041,23 @@ fn on_macos_putting_a_token_in_force_needs_force() {
     assert!(flat(&err).contains("--force"), "{err}");
     assert!(sb.settings().is_none(), "nothing may be written without it");
 }
+
+/// Renewing the token in force is not a new decision, on macOS either: the
+/// Keychain login went when it was first put in force. Asking for --force
+/// again left a renewal half-done -- stored, but not in force.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_renewing_the_token_in_force_needs_no_force() {
+    let sb = Sandbox::new();
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    );
+    let renewed = LONG_LIVED.replace("CCCCCCCC", "EEEEEEEE");
+    let (out, err, code) = sb.run_stdin(&["token", "add", "work", "--stdin"], &renewed);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(
+        sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        renewed.as_str()
+    );
+}

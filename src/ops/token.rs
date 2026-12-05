@@ -224,8 +224,12 @@ pub fn add(
     };
     tokens::save(ctx.paths(), name, &record)?;
 
+    // Renewing the token in force is not a new decision: on macOS the
+    // Keychain login went when it was first put in force, so asking for
+    // `--force` again would only make a renewal fail half-done -- stored
+    // here, while every session went on using the old token.
     let used = if opts.use_now || was_in_force {
-        Some(use_token(ctx, name, opts.force)?)
+        Some(use_token(ctx, name, opts.force || was_in_force)?)
     } else {
         None
     };
