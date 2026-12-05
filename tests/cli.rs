@@ -5147,7 +5147,7 @@ fn setup_takes_a_token_for_every_saved_login_and_puts_the_first_in_force() {
     let exe = fake_claude().to_string_lossy().to_string();
 
     let (out, err, code) = sb.run_stdin(
-        &["setup", "--claude-path", &exe],
+        &["setup", "--force", "--claude-path", &exe],
         &format!("{LONG_LIVED}\n{second}\n"),
     );
     assert_eq!(code, 0, "{out}{err}");
@@ -5184,12 +5184,15 @@ fn setup_for_one_account_leaves_what_is_in_force_alone() {
     let exe = fake_claude().to_string_lossy().to_string();
     let second = LONG_LIVED.replace("CCCCCCCC", "GGGGGGGG");
     sb.run_stdin(
-        &["setup", "--claude-path", &exe],
+        &["setup", "--force", "--claude-path", &exe],
         &format!("{LONG_LIVED}\n{second}\n"),
     );
 
     let renewed = LONG_LIVED.replace("CCCCCCCC", "HHHHHHHH");
-    let (out, err, code) = sb.run_stdin(&["setup", "work", "--claude-path", &exe], &renewed);
+    let (out, err, code) = sb.run_stdin(
+        &["setup", "work", "--force", "--claude-path", &exe],
+        &renewed,
+    );
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(
         sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
@@ -5205,7 +5208,7 @@ fn setup_stores_nothing_when_the_login_is_not_finished() {
     sb.run(&["save", "work"]);
     let exe = fake_claude().to_string_lossy().to_string();
     let (out, err, code) = sb.run_stdin_env(
-        &["setup", "--claude-path", &exe],
+        &["setup", "--force", "--claude-path", &exe],
         LONG_LIVED,
         &[("FAKE_CLAUDE_MODE", "setup_fails")],
     );
