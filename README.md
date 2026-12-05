@@ -58,17 +58,17 @@ scheduled refresh first, so no task is left pointing at a binary that is gone.
 Every release carries one for `amd64` and `arm64`:
 
 ```sh
-curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.3.11/ccred_0.3.11_amd64.deb
-sudo apt install ./ccred_0.3.11_amd64.deb
+curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.4.0/ccred_0.4.0_amd64.deb
+sudo apt install ./ccred_0.4.0_amd64.deb
 ```
 
 `apt install` runs as root, so it is worth checking what you are handing it.
 The package carries a checksum and a provenance attestation of its own:
 
 ```sh
-curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.3.11/ccred_0.3.11_amd64.deb.sha256
-sha256sum -c ccred_0.3.11_amd64.deb.sha256
-gh attestation verify ccred_0.3.11_amd64.deb --repo Zigecek/ccred
+curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.4.0/ccred_0.4.0_amd64.deb.sha256
+sha256sum -c ccred_0.4.0_amd64.deb.sha256
+gh attestation verify ccred_0.4.0_amd64.deb --repo Zigecek/ccred
 ```
 
 It carries no maintainer scripts on purpose: a `postinst` must not install the
@@ -101,7 +101,7 @@ That, and why Defender intermittently flags this command line, is written up in
 To read every byte before running anything:
 
 ```powershell
-$v = "0.3.11"
+$v = "0.4.0"
 $z = "ccred-x86_64-pc-windows-msvc.zip"
 irm "https://github.com/Zigecek/ccred/releases/download/v$v/$z" -OutFile $z
 (Get-FileHash $z -Algorithm SHA256).Hash    # compare against the .sha256 on the release
