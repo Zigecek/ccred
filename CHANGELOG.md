@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.0
+
+- **Long-lived tokens: one login a year, on every machine.** A `/login`
+  lasts about thirty days -- a login on 2026-12-05 reported its end as
+  2027-01-04 -- and nothing moves that, and its refresh token is single-use,
+  so it cannot be shared between machines: two accounts on four machines was
+  eight logins a month. `claude setup-token` prints a token that lasts a
+  year and rotates nothing. `ccred token add <name>` stores it, `ccred token
+  use <name>` puts it in force for every `claude` on the machine through
+  `env` in Claude Code's `settings.json` (patched, never regenerated, and
+  made private once it holds a token), and `ccred token push <name>
+  <host>...` copies it over ssh's stdin -- never a command line -- into
+  `ccred token add --stdin` on the other side. `token list`, `token off`
+  and `token rm` do what they say; adding under the name in force is how a
+  token is renewed, and puts the new one in force too.
+- **A token's deadline is watched.** `refresh` reports every stored token
+  and exits 4 from thirty days before one runs out; `doctor` warns, and
+  errors once the token in force has run out; `current` and `list` show
+  which one is in force and how long it has. With a token in force,
+  `refresh` leaves the logins alone -- a probe would run on the token and
+  exchange nothing, and earn a backoff for it -- and `doctor` reports an
+  expired login as context rather than an error. `switch` says that the
+  login it moved is not what runs while a token is in force.
+- **Notices.** `ccred notify set <url>` makes a scheduled run that needs a
+  person POST a notice to an ntfy-compatible URL: a login lapsing, a token a
+  month from running out, a broken profile. Two machines exited 4 twice a
+  week for two months, every time naming the login that had lapsed, and
+  nobody heard. Only the URL's host is ever printed; a run started by hand
+  does not notify. `notify test` sends one now, `notify off` stops them.
+- **A stale pointer no longer starves the live login's profile.** After
+  `claude /login` as another saved account without `ccred switch`, every
+  refresh refused to mirror -- the live account was not the pointer's --
+  while the profile that *was* the live account's ran out with its login
+  still good. A refresh now moves the pointer to that profile and says so.
+  It moves only on certainty: the pointer's own account known and
+  different, exactly one saved profile matching, and the live tokens not
+  stored under some other profile.
+
 ## 0.3.11
 
 - **`ccred restore <name>-desktop` says what is actually wrong.** It came

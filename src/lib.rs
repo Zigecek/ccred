@@ -18,6 +18,7 @@ pub mod journal;
 pub mod lockfile;
 pub mod logbook;
 pub mod model;
+pub mod notify;
 pub mod ops;
 pub mod paths;
 pub mod proc;
@@ -25,6 +26,7 @@ pub mod profile;
 pub mod redact;
 pub mod schedule;
 pub mod store;
+pub mod token;
 pub mod ui;
 pub mod validate;
 

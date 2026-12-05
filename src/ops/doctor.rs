@@ -233,6 +233,13 @@ pub fn doctor(ctx: &Ctx) -> crate::Result<Vec<Finding>> {
     }
 
     // --- who is live ------------------------------------------------------
+    //
+    // Everything from here to the end of the profile checks is about the
+    // login in `.credentials.json`. With a long-lived token in force that
+    // login is bypassed, so what is wrong with it is context, not an error:
+    // the range is noted and toned down below.
+    let token_mode = super::token::token_mode(ctx);
+    let logins_from = findings.len();
     let live = ctx.live_store();
     let account = ctx.live_account();
     match crate::store::load_unlocked(&live) {
@@ -437,6 +444,11 @@ pub fn doctor(ctx: &Ctx) -> crate::Result<Vec<Finding>> {
         }
     }
 
+    if token_mode {
+        bypassed(&mut findings[logins_from..]);
+    }
+    findings.extend(token_findings(ctx));
+
     findings.push(env_auth_finding());
     findings.push(claude_binary_finding());
     findings.push(permissions_finding(ctx));
@@ -454,6 +466,77 @@ pub fn doctor(ctx: &Ctx) -> crate::Result<Vec<Finding>> {
     }
 
     Ok(findings)
+}
+
+/// Tone down what is wrong with logins that a long-lived token bypasses.
+///
+/// An expired login under a token in force is a fact, not a fault: nothing
+/// runs on it. Reported as an error it turned `doctor` red on every machine
+/// set up exactly as intended, which teaches people to ignore red.
+fn bypassed(findings: &mut [Finding]) {
+    for f in findings {
+        if f.severity != Severity::Ok {
+            f.severity = Severity::Ok;
+            let note = "not in use: a long-lived token is in force";
+            f.detail = Some(match f.detail.take() {
+                Some(d) => format!("{note}. {d}"),
+                None => note.to_string(),
+            });
+        }
+    }
+}
+
+/// The long-lived tokens: the one in force, and every one stored.
+fn token_findings(ctx: &Ctx) -> Vec<Finding> {
+    use super::token::InForce;
+    use crate::token::TokenHealth;
+
+    let mut out = Vec::new();
+    let overview = super::token::overview(ctx);
+    if let Some(why) = &overview.settings_error {
+        out.push(Finding::error(
+            "Claude Code's settings.json cannot be read",
+            format!("{why}; whether a long-lived token is in force is unknown"),
+        ));
+    }
+    if overview.in_force == InForce::Unknown {
+        out.push(Finding::warn(
+            "settings.json puts a long-lived token in force that ccred has not stored",
+            concat!(
+                "nothing warns before it runs out. `ccred token add <name>` and paste it ",
+                "to manage it, or `ccred token off` to go back to the login"
+            ),
+        ));
+    }
+    for row in &overview.rows {
+        let whose = row
+            .account
+            .as_deref()
+            .map(|a| format!(" ({a})"))
+            .unwrap_or_default();
+        let what = if row.in_force {
+            format!("long-lived token '{}'{whose} is in force", row.name)
+        } else {
+            format!("long-lived token '{}'{whose} is stored", row.name)
+        };
+        let renew = format!(
+            "run `claude setup-token`, then `ccred token add {}`, and `ccred token push {}` to the other machines",
+            row.name, row.name
+        );
+        out.push(match row.health {
+            TokenHealth::Ok => Finding::ok(format!("{what}, {} days left", row.days_left)),
+            TokenHealth::ExpiringSoon => Finding::warn(
+                format!("{what} and runs out in {} days", row.days_left),
+                renew,
+            ),
+            // Only an error when something runs on it.
+            TokenHealth::Expired if row.in_force => {
+                Finding::error(format!("{what} and has run out"), renew)
+            }
+            TokenHealth::Expired => Finding::warn(format!("{what} and has run out"), renew),
+        });
+    }
+    out
 }
 
 /// Variables that make Claude Code authenticate from the environment and

@@ -169,6 +169,20 @@ pub fn switch(ctx: &Ctx, target: &ProfileName, force: bool) -> crate::Result<Swi
         .map(|m| m.account.label())
         .unwrap_or_else(|| "<unknown account>".into());
 
+    // The switch is real and the login moved, but nothing will run on it
+    // while a token outranks it -- which, unsaid, reads as a switch that
+    // did not work.
+    if super::token::token_mode(ctx) {
+        warnings.push(
+            concat!(
+                "a long-lived token in settings.json is what Claude Code uses here, not ",
+                "this login; `ccred token use <name>` switches that, `ccred token off` ",
+                "goes back to logins"
+            )
+            .to_string(),
+        );
+    }
+
     Ok(SwitchReport {
         from: from.map(|n| n.as_str().to_string()),
         to: target.as_str().to_string(),

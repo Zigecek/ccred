@@ -45,6 +45,9 @@ pub enum CcredError {
     #[error("profile '{0}' not found")]
     ProfileNotFound(String),
 
+    #[error("no long-lived token named '{0}'; `ccred token add {0}` stores one")]
+    TokenNotFound(String),
+
     /// The incoming credentials belong to a different account than the profile.
     ///
     /// This is the gap that the refresh-window check cannot see: two accounts
@@ -82,6 +85,11 @@ pub enum CcredError {
     /// "something is wrong with the credentials".
     #[error("{0}")]
     ClaudeMissing(String),
+
+    /// Something this command needs has not been set up. Like a missing
+    /// `claude`, a configuration problem and not an unsafe state.
+    #[error("{0}")]
+    NotConfigured(String),
 
     #[error("I/O error at {path}")]
     Io {
@@ -141,12 +149,12 @@ impl CcredError {
             CcredError::RefusedSymlink(_) => ExitCode::Unsafe,
             CcredError::InvalidProfileName { .. } => ExitCode::NotFound,
             CcredError::PathEscape { .. } => ExitCode::Unsafe,
-            CcredError::ProfileNotFound(_) => ExitCode::NotFound,
+            CcredError::ProfileNotFound(_) | CcredError::TokenNotFound(_) => ExitCode::NotFound,
             CcredError::AccountMismatch { .. } => ExitCode::Unsafe,
             CcredError::AccountUnverifiable { .. } => ExitCode::Unsafe,
             CcredError::Schedule(_) => ExitCode::Misconfigured,
             CcredError::Busy(_) => ExitCode::Busy,
-            CcredError::ClaudeMissing(_) => ExitCode::Misconfigured,
+            CcredError::ClaudeMissing(_) | CcredError::NotConfigured(_) => ExitCode::Misconfigured,
             CcredError::Io { .. } => ExitCode::Internal,
             CcredError::Json { .. } | CcredError::Encoding { .. } => ExitCode::Unsafe,
         }

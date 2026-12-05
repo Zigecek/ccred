@@ -31,6 +31,40 @@ access and refresh tokens for your Anthropic account.
   does not read the Keychain yet, so on that platform it only sees the
   plaintext fallback file. This is a known gap, not a claim of support.
 
+### Long-lived tokens
+
+A token from `claude setup-token` is a credential on its own: no refresh
+token, valid for a year, usable from any machine. Anyone who reads it can use
+the subscription until it runs out or is revoked from the account's settings.
+
+- **Stored** in `~/.ccred/tokens/<name>/token.json`, `0600` on Unix, the
+  profile directory's ACL on Windows, like every other credential here.
+- **In force**, it is written into Claude Code's own `settings.json` as
+  `env.CLAUDE_CODE_OAUTH_TOKEN`, because that is the one place every
+  `claude` on the machine reads. That file is made `0600` when it gets the
+  token. Remember it if you share or sync `~/.claude/settings.json` -- a
+  dotfiles repository is the obvious way to leak it.
+- **Copied** with `ccred token push`, it travels on ssh's stdin into `ccred
+  token add --stdin` on the other side. It is never put on a command line,
+  where other users of either machine could see it in the process list, and
+  never written to a temporary file.
+- **Written without `expose()`.** `Secret` serialises transparently, so the
+  token reaches `settings.json` and ssh's stdin through serde; the rule that
+  only two modules may call `expose()` still holds, and the leak test covers
+  every `token` command.
+- ccred never spawns `claude` with the variable set (see CLAUDE.md for the
+  macOS Keychain reason), so it cannot ask whose a token is: the account
+  shown beside one is what you gave, or the account of the login saved under
+  the same name.
+
+### Notices
+
+`ccred notify set <url>` keeps the URL in `~/.ccred/notify.json`, `0600`.
+On a public ntfy server the topic in that URL is the only thing between a
+stranger and your notices, so only the URL's scheme and host are ever
+printed. A notice is rendered like any other output -- names, day counts and
+the advice that goes with them -- and holds no token.
+
 ### Claude Desktop
 
 The Desktop logs in on its own, and what it stores is not a file this tool

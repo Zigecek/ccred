@@ -332,6 +332,32 @@ impl Paths {
     pub fn desktop_profile_dir(&self, name: &ProfileName) -> crate::Result<PathBuf> {
         confine(&self.desktop_store_dir(), name)
     }
+
+    /// Claude Code's user settings, whose `env` block is where a long-lived
+    /// token is put so that every `claude` started on this machine uses it.
+    pub fn claude_settings_file(&self) -> PathBuf {
+        self.claude_config_dir.join("settings.json")
+    }
+
+    /// Where long-lived tokens from `claude setup-token` are kept.
+    pub fn tokens_dir(&self) -> PathBuf {
+        self.ccred_home.join("tokens")
+    }
+
+    /// One token's directory. A directory rather than a file so the name
+    /// goes through the same `confine` as a profile's.
+    pub fn token_dir(&self, name: &ProfileName) -> crate::Result<PathBuf> {
+        confine(&self.tokens_dir(), name)
+    }
+
+    pub fn token_file(&self, name: &ProfileName) -> crate::Result<PathBuf> {
+        Ok(self.token_dir(name)?.join("token.json"))
+    }
+
+    /// Where to send a notice when an unattended run needs a person.
+    pub fn notify_config(&self) -> PathBuf {
+        self.ccred_home.join("notify.json")
+    }
 }
 
 /// What Claude Code calls the variable that relocates the credential file.

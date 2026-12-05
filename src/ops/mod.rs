@@ -10,6 +10,7 @@ pub mod refresh;
 pub mod schedule;
 pub mod simple;
 pub mod switch;
+pub mod token;
 pub mod uninstall;
 
 use crate::lockfile::DirLock;

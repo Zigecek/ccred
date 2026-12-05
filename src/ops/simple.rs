@@ -82,6 +82,10 @@ pub struct CurrentReport {
     /// than refusing to say anything. `doctor` is where it fails loudly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_error: Option<String>,
+    /// A long-lived token in `settings.json`. When there is one, it is what
+    /// every `claude` here runs on, and the login above is bypassed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<super::token::TokenInForce>,
 }
 
 pub fn current(ctx: &Ctx) -> crate::Result<CurrentReport> {
@@ -173,6 +177,7 @@ pub fn current(ctx: &Ctx) -> crate::Result<CurrentReport> {
         desktop,
         pointer_mismatch,
         live_error,
+        token: super::token::token_in_force(ctx),
     })
 }
 
@@ -222,11 +227,12 @@ pub fn pointer_note(ctx: &Ctx) -> Option<PointerNote> {
     }
 }
 
-/// Both tables of `ccred list`.
+/// Every table of `ccred list`.
 #[derive(Debug, Clone)]
 pub struct Listing {
     pub profiles: Vec<ProfileRow>,
     pub desktop: Vec<super::desktop::DesktopRow>,
+    pub tokens: super::token::TokenOverview,
 }
 
 /// One row of `list --json`, saying which table it is from.
@@ -235,16 +241,18 @@ pub struct Listing {
 pub enum ListRow<'a> {
     ClaudeCode(&'a ProfileRow),
     Desktop(&'a super::desktop::DesktopRow),
+    Token(&'a super::token::TokenRow),
 }
 
 impl Listing {
     /// Profiles first, in the shape they have always had, then the Desktop
-    /// rows after them.
+    /// rows, then the long-lived tokens.
     pub fn rows(&self) -> Vec<ListRow<'_>> {
         self.profiles
             .iter()
             .map(ListRow::ClaudeCode)
             .chain(self.desktop.iter().map(ListRow::Desktop))
+            .chain(self.tokens.rows.iter().map(ListRow::Token))
             .collect()
     }
 }
@@ -253,6 +261,7 @@ pub fn listing(ctx: &Ctx) -> crate::Result<Listing> {
     Ok(Listing {
         profiles: list(ctx)?,
         desktop: super::desktop::rows(ctx),
+        tokens: super::token::overview(ctx),
     })
 }
 

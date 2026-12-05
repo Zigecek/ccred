@@ -38,6 +38,8 @@ const EXAMPLES: &str = "Examples:
   ccred switch personal      make another saved profile the active one
   ccred list                 every profile, and how much window each has left
   ccred schedule install     keep idle profiles alive without being asked
+  ccred token add work --use a year-long token from `claude setup-token`, in force
+  ccred token push work vps  the same token on another machine, over ssh
 
 Every command takes --json for machine-readable output.
 A bare `ccred <name>` is not a switch alias, so a profile may safely be
@@ -127,6 +129,19 @@ pub enum Command {
         force: bool,
     },
 
+    /// Long-lived tokens: one login a year, on every machine at once.
+    ///
+    /// A `/login` lasts about thirty days and its refresh token cannot be
+    /// shared between machines. `claude setup-token` prints a token that
+    /// lasts a year and can: store it with `ccred token add <name>`, put it
+    /// in force with `ccred token use <name>`, and copy it to other machines
+    /// with `ccred token push <name> <host>...`. In force, it is what every
+    /// `claude` on the machine uses, via `env` in Claude Code's
+    /// settings.json. Remote Control and claude.ai connectors need a login
+    /// and do not work with it.
+    #[command(display_order = 5)]
+    Token(TokenArgs),
+
     /// Give a saved profile another name.
     ///
     /// Moves the profile and the copies that belong to it, and takes the
@@ -134,7 +149,7 @@ pub enum Command {
     /// saved under the same name moves with it, since the two are one
     /// profile under two roofs. No credential is written: `rm` and `save`
     /// again only works for the account that happens to be logged in.
-    #[command(display_order = 5)]
+    #[command(display_order = 6)]
     Rename {
         /// The profile to move.
         from: String,
@@ -149,7 +164,7 @@ pub enum Command {
     /// back. A Desktop login has no such copy -- its token is encrypted and
     /// cannot be read, so there is nothing to keep -- and removing one only
     /// forgets a parked directory.
-    #[command(alias = "remove", display_order = 6)]
+    #[command(alias = "remove", display_order = 7)]
     Rm {
         /// The profile to delete.
         name: String,
@@ -172,7 +187,7 @@ pub enum Command {
     /// A profile that `rm` deleted comes back the same way: `rm` copies it
     /// aside first and says where, and this is what reads that copy. Only
     /// `rm --purge` leaves nothing to come back from.
-    #[command(display_order = 7)]
+    #[command(display_order = 8)]
     Restore {
         /// The profile to put back: its credentials, or the profile itself.
         name: String,
@@ -182,7 +197,7 @@ pub enum Command {
     ///
     /// Safe to run more often than needed: it checks when it last ran and
     /// exits successfully without doing anything if that was recent.
-    #[command(display_order = 8)]
+    #[command(display_order = 9)]
     Refresh {
         /// Do nothing if the last run was more recent than this many hours.
         #[arg(long, value_name = "HOURS")]
@@ -217,11 +232,20 @@ pub enum Command {
     },
 
     /// Install, remove or inspect the background refresh schedule.
-    #[command(display_order = 9)]
+    #[command(display_order = 10)]
     Schedule(ScheduleArgs),
 
+    /// Get a notice when a scheduled run needs you (ntfy-compatible URL).
+    ///
+    /// A scheduled run that finds a login lapsing or a token running out
+    /// says so in its log, which nobody reads. With a URL set, it also posts
+    /// a notice there -- `https://ntfy.sh/<topic>`, a self-hosted ntfy, or
+    /// anything else that takes a plain POST.
+    #[command(display_order = 11)]
+    Notify(NotifyArgs),
+
     /// Check for anything that is quietly wrong.
-    #[command(display_order = 10)]
+    #[command(display_order = 12)]
     Doctor,
 
     /// Remove ccred from this machine.
@@ -233,7 +257,7 @@ pub enum Command {
     /// A binary installed by Scoop, npm, Homebrew, apt or cargo is left for
     /// that tool to remove, and the command to do it is printed: deleting a
     /// file a package manager tracks corrupts its record of what is installed.
-    #[command(display_order = 11)]
+    #[command(display_order = 13)]
     Uninstall {
         /// Also delete every stored profile, backup and log under ~/.ccred.
         /// Those are the only copies of accounts that are not logged in.
@@ -252,7 +276,7 @@ pub enum Command {
     /// A scheduled run is otherwise invisible on Windows, where Task
     /// Scheduler discards its output entirely. Decisions and numbers only --
     /// never an error message, which could echo a token.
-    #[command(display_order = 12)]
+    #[command(display_order = 14)]
     Log {
         /// How many runs to show.
         #[arg(long, short = 'n', value_name = "COUNT", default_value_t = 20)]
@@ -266,6 +290,107 @@ pub enum Command {
     /// was reorganised to remove, so the answer is a hint, not a guess.
     #[command(external_subcommand)]
     Unknown(Vec<String>),
+}
+
+#[derive(Debug, Args)]
+pub struct TokenArgs {
+    #[command(subcommand)]
+    pub action: TokenAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// Store a token from `claude setup-token` under a name.
+    ///
+    /// Asks for the token, or reads it from stdin. Adding under a name that
+    /// is already in force replaces the token in force as well -- which is
+    /// how a token is renewed.
+    Add {
+        /// Name for it: letters, digits, dot, underscore, hyphen.
+        name: String,
+        /// Read the token from stdin rather than asking for it.
+        #[arg(long)]
+        stdin: bool,
+        /// Whose account it is, for the listing. Defaults to the account of
+        /// the saved login with the same name.
+        #[arg(long, value_name = "EMAIL")]
+        account: Option<String>,
+        /// How many days it lasts, counted from now.
+        #[arg(long, value_name = "DAYS", default_value_t = 365,
+              value_parser = clap::value_parser!(i64).range(1..=3650))]
+        days: i64,
+        /// Put it in force right away.
+        #[arg(long = "use")]
+        use_now: bool,
+        /// With --use on macOS: accept that Claude Code removes the Keychain
+        /// login when a token is set.
+        #[arg(long, short)]
+        force: bool,
+    },
+    /// Put a stored token in force for every `claude` on this machine.
+    ///
+    /// Written to `env` in Claude Code's settings.json. Sessions already
+    /// running keep what they started with.
+    Use {
+        /// The token to put in force.
+        name: String,
+        /// On macOS: accept that Claude Code removes the Keychain login when
+        /// a token is set, so `token off` will need `claude auth login`.
+        #[arg(long, short)]
+        force: bool,
+    },
+    /// Take the token out of settings.json; the login is used again.
+    Off,
+    /// Stored tokens, how long each has left, and which is in force.
+    #[command(alias = "ls")]
+    List,
+    /// Forget a stored token. The one in force has to be taken out first.
+    #[command(alias = "remove")]
+    Rm {
+        /// The token to forget.
+        name: String,
+    },
+    /// Copy a stored token to other machines over ssh.
+    ///
+    /// The token travels on ssh's stdin into `ccred token add --stdin` on
+    /// the other side, so it is never on a command line or in a temporary
+    /// file. ccred has to be installed there.
+    Push {
+        /// The token to copy.
+        name: String,
+        /// Where to: a Host from ~/.ssh/config, or user@host.
+        #[arg(required = true, value_name = "SSH_TARGET")]
+        targets: Vec<String>,
+        /// Put it in force there too.
+        #[arg(long = "use")]
+        use_there: bool,
+        /// How to run ccred on the other machines, when it is not on the
+        /// PATH an ssh command gets.
+        #[arg(long, value_name = "COMMAND", default_value = "ccred")]
+        remote_ccred: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct NotifyArgs {
+    #[command(subcommand)]
+    pub action: Option<NotifyAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyAction {
+    /// Post notices to URL, e.g. https://ntfy.sh/<your-topic>.
+    Set {
+        /// Where to POST. Kept in ~/.ccred/notify.json; only its host is
+        /// ever printed.
+        url: String,
+    },
+    /// Send a test notice now.
+    Test,
+    /// Stop sending notices.
+    Off,
+    /// Where notices go (the default).
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -332,6 +457,53 @@ mod tests {
             let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
             assert!(cli.json, "{args:?}");
         }
+    }
+
+    #[test]
+    fn token_commands_parse() {
+        let cli = Cli::try_parse_from(["ccred", "token", "add", "karel", "--stdin", "--use"])
+            .expect("must parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Token(TokenArgs {
+                action: TokenAction::Add {
+                    stdin: true,
+                    use_now: true,
+                    days: 365,
+                    ..
+                }
+            }))
+        ));
+        let cli = Cli::try_parse_from(["ccred", "token", "push", "karel", "a", "b", "--use"])
+            .expect("must parse");
+        match cli.command {
+            Some(Command::Token(TokenArgs {
+                action:
+                    TokenAction::Push {
+                        targets,
+                        use_there: true,
+                        remote_ccred,
+                        ..
+                    },
+            })) => {
+                assert_eq!(targets, ["a", "b"]);
+                assert_eq!(remote_ccred, "ccred");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A push to nowhere is a usage error, not a silent no-op.
+        assert!(Cli::try_parse_from(["ccred", "token", "push", "karel"]).is_err());
+        // Nor is a lifetime of zero days a token.
+        assert!(Cli::try_parse_from(["ccred", "token", "add", "k", "--days", "0"]).is_err());
+    }
+
+    #[test]
+    fn notify_with_no_action_is_status() {
+        let cli = Cli::try_parse_from(["ccred", "notify"]).expect("must parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Notify(NotifyArgs { action: None }))
+        ));
     }
 
     /// `refresh --force` and `switch --force` mean different things, and both

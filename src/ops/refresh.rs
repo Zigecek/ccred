@@ -43,6 +43,7 @@ use super::Ctx;
 use crate::atomic::write_atomic;
 use crate::claude_cli::{ClaudeCli, Probe};
 use crate::error::CcredError;
+use crate::model::AccountIdentity;
 use crate::store::resolve::{StorageScope, scope_for};
 use crate::store::{CredentialStore, now_ms};
 use crate::validate::{ProfileName, validate_credentials};
@@ -162,6 +163,21 @@ pub struct ProfileResult {
 pub struct RefreshReport {
     pub status: String,
     pub profiles: Vec<ProfileResult>,
+    /// Long-lived tokens, and how long each has left. Checked on every run
+    /// that is not skipped, whether or not one is in force.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<super::token::TokenCheck>,
+    /// The active pointer was moved to the profile the live login is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Adoption>,
+}
+
+/// The pointer named one profile while another's account was logged in, and
+/// a run moved it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Adoption {
+    pub from: Option<String>,
+    pub to: String,
 }
 
 impl RefreshReport {
@@ -169,6 +185,8 @@ impl RefreshReport {
         RefreshReport {
             status: format!("skipped: {reason}"),
             profiles: Vec::new(),
+            tokens: Vec::new(),
+            adopted: None,
         }
     }
 
@@ -182,7 +200,7 @@ impl RefreshReport {
                     | Decision::Blocked
                     | Decision::ExpiringSoon
             )
-        })
+        }) || self.tokens.iter().any(|t| t.health.needs_attention())
     }
 
     /// Did anything happen that trying again might fix?
@@ -269,7 +287,18 @@ pub fn preview(ctx: &Ctx, opts: &RefreshOptions) -> crate::Result<RefreshReport>
     if rate_limited(ctx, opts, now) {
         return Ok(RefreshReport::skipped("last run was recent"));
     }
-    let active = ctx.repo().active().unwrap_or(None);
+    if super::token::token_mode(ctx) {
+        return Ok(RefreshReport {
+            status: "dry run on a long-lived token".to_string(),
+            profiles: Vec::new(),
+            tokens: super::token::checks(ctx),
+            adopted: None,
+        });
+    }
+    let pointer = ctx.repo().active().unwrap_or(None);
+    // As the real run would see it: after moving a stale pointer.
+    let adopted = adoption_candidate(ctx, pointer.as_ref());
+    let active = adopted.clone().or(pointer.clone());
     let mut profiles = Vec::new();
 
     for name in ctx.repo().list()? {
@@ -305,6 +334,96 @@ pub fn preview(ctx: &Ctx, opts: &RefreshOptions) -> crate::Result<RefreshReport>
     Ok(RefreshReport {
         status: "dry run".to_string(),
         profiles,
+        tokens: super::token::checks(ctx),
+        adopted: adopted.map(|to| Adoption {
+            from: pointer.map(|p| p.as_str().to_string()),
+            to: to.as_str().to_string(),
+        }),
+    })
+}
+
+/// Which saved profile the live login is, when the pointer names another.
+///
+/// The pointer is ccred's belief about which profile is live, and it goes
+/// stale whenever someone logs in with `claude` directly. Left stale, every
+/// run refused to mirror -- the live account is not the pointer's -- while
+/// the profile that *is* the live account's starved: its copy ran out with
+/// the login it should have been copying still good. Seen on two machines
+/// for two months, `blocked` and `needs login` side by side twice a week.
+///
+/// Pure, so the rule is tested without a store. Moves only on certainty:
+/// the pointer's own account must be known and different (or the pointer
+/// absent, or naming nothing saved), and exactly one saved profile must be
+/// the live account. Unknown is never a match.
+pub fn adoption_target(
+    active: Option<&ProfileName>,
+    live: &AccountIdentity,
+    owners: &[(ProfileName, AccountIdentity)],
+) -> Option<ProfileName> {
+    if live == &AccountIdentity::default() {
+        return None;
+    }
+    if let Some(active) = active
+        && let Some((_, account)) = owners.iter().find(|(name, _)| name == active)
+        && live.same_account_as(account) != Some(false)
+    {
+        // The pointer is right, or cannot be shown wrong.
+        return None;
+    }
+    let mut matching = owners
+        .iter()
+        .filter(|(_, account)| live.same_account_as(account) == Some(true))
+        .map(|(name, _)| name);
+    match (matching.next(), matching.next()) {
+        (Some(only), None) => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// `adoption_target` against the real store, with the tokens as the final
+/// word: live tokens already stored as some profile are that profile's,
+/// whatever `.claude.json` says -- the state a switch that died half-way
+/// leaves behind.
+fn adoption_candidate(ctx: &Ctx, active: Option<&ProfileName>) -> Option<ProfileName> {
+    if crate::journal::SwitchJournal::unsettled(&ctx.paths().unsettled_switch()).is_some() {
+        return None;
+    }
+    let live = ctx.live_account();
+    if !live.is_known() {
+        return None;
+    }
+    let owners: Vec<(ProfileName, AccountIdentity)> = ctx
+        .repo()
+        .list()
+        .ok()?
+        .into_iter()
+        .filter_map(|name| {
+            let meta = ctx.repo().meta(&name).ok()??;
+            Some((name, meta.account))
+        })
+        .collect();
+    let target = adoption_target(active, &live.identity, &owners)?;
+    if let Ok(Some(l)) = crate::store::load_unlocked(&ctx.live_store()) {
+        let holders = ctx.repo().holders_of(&l.creds.oauth.refresh_token);
+        if !holders.is_empty() && !holders.contains(&target) {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+/// Move a stale pointer to the profile the live login is, under the
+/// profiles lock so a switch cannot land in between.
+fn adopt_live_owner(ctx: &Ctx) -> Option<Adoption> {
+    let _profiles = ctx.lock_profiles(PROFILES_LOCK_TIMEOUT).ok()?;
+    // A pointer too damaged to read is `doctor`'s to report, not ours to
+    // overwrite.
+    let active = ctx.repo().active().ok()?;
+    let target = adoption_candidate(ctx, active.as_ref())?;
+    ctx.repo().set_active(&target).ok()?;
+    Some(Adoption {
+        from: active.map(|a| a.as_str().to_string()),
+        to: target.as_str().to_string(),
     })
 }
 
@@ -473,6 +592,25 @@ pub fn refresh(ctx: &Ctx, opts: &RefreshOptions) -> crate::Result<RefreshReport>
         return Ok(skipped_and_logged(ctx, opts, now, "last run was recent"));
     }
 
+    // With a long-lived token in force, the logins are bypassed: every
+    // `claude` -- a probe included, since it reads the same settings -- runs
+    // on the token and exchanges nothing, so a probe could only fail and earn
+    // a backoff. The token's deadline is what there is to watch.
+    if super::token::token_mode(ctx) {
+        let report = RefreshReport {
+            status: "ran on a long-lived token; logins left alone".to_string(),
+            profiles: Vec::new(),
+            tokens: super::token::checks(ctx),
+            adopted: None,
+        };
+        write_last_run(ctx, crate::store::now_ms(), &report)?;
+        let _ = crate::logbook::append(
+            &ctx.paths().log_dir(),
+            &log_entry(now, &report, opts.if_older_than_ms.is_some()),
+        );
+        return Ok(report);
+    }
+
     // Settle a switch that died part-way before deciding which profile is
     // active. Left alone, the profile it was moving to counts as idle -- and
     // refreshing its stored copy, which holds the very token that is now
@@ -502,6 +640,9 @@ pub fn refresh(ctx: &Ctx, opts: &RefreshOptions) -> crate::Result<RefreshReport>
             (Err(e), _) | (_, Err(e)) => return Err(e),
         }
     }
+
+    // After settling a switch, which may itself have moved the pointer.
+    let adopted = adopt_live_owner(ctx);
 
     let mut results = Vec::new();
     let mut spawned = 0usize;
@@ -752,6 +893,22 @@ pub fn refresh(ctx: &Ctx, opts: &RefreshOptions) -> crate::Result<RefreshReport>
         });
     }
 
+    // Said on the row it concerns, ahead of what the mirror did.
+    if let Some(a) = &adopted
+        && let Some(row) = results.iter_mut().find(|r| r.name == a.to)
+    {
+        let note = match &a.from {
+            Some(from) => {
+                format!("now the active profile: the live login is its account, not '{from}''s")
+            }
+            None => "now the active profile: the live login is its account".to_string(),
+        };
+        row.detail = Some(match row.detail.take() {
+            Some(d) => format!("{note}; {d}"),
+            None => note,
+        });
+    }
+
     let report = RefreshReport {
         // The status is what `doctor` and a scheduler read back, so say which
         // kind of "ran" this was.
@@ -761,6 +918,8 @@ pub fn refresh(ctx: &Ctx, opts: &RefreshOptions) -> crate::Result<RefreshReport>
             "ran".to_string()
         },
         profiles: results,
+        tokens: super::token::checks(ctx),
+        adopted,
     };
     // The finish, not the `now` the run started with: a run that spawned
     // four probes can take minutes, and the record says when it ended.
@@ -1113,6 +1272,21 @@ fn log_entry(now: i64, report: &RefreshReport, scheduled: bool) -> crate::logboo
                 window_days_before: p.window_days_before,
                 window_days_after: p.window_days_after,
             })
+            // Tokens as lines of their own. A `:` cannot be in a profile
+            // name, so `token:work` cannot be mistaken for one.
+            .chain(report.tokens.iter().map(|t| {
+                crate::logbook::ProfileLine {
+                    name: format!("token:{}", t.name),
+                    decision: match t.health {
+                        crate::token::TokenHealth::Ok => "token_ok",
+                        crate::token::TokenHealth::ExpiringSoon => "token_expiring",
+                        crate::token::TokenHealth::Expired => "token_expired",
+                    }
+                    .to_string(),
+                    window_days_before: Some(t.days_left),
+                    window_days_after: None,
+                }
+            }))
             .collect(),
     }
 }
@@ -1336,6 +1510,8 @@ mod tests {
                 window_days_before: None,
                 window_days_after: None,
             }],
+            tokens: Vec::new(),
+            adopted: None,
         };
         assert!(report.needs_attention());
 
@@ -1348,8 +1524,103 @@ mod tests {
                 window_days_before: Some(20),
                 window_days_after: None,
             }],
+            tokens: Vec::new(),
+            adopted: None,
         };
         assert!(!quiet.needs_attention());
+    }
+
+    /// A token running out is the one thing a token-only machine has to say,
+    /// so it must reach the exit code and the notice like a lapsed login.
+    #[test]
+    fn a_token_running_out_needs_a_person() {
+        use crate::token::TokenHealth;
+        let with = |health| RefreshReport {
+            status: "ran on a long-lived token; logins left alone".into(),
+            profiles: Vec::new(),
+            tokens: vec![super::super::token::TokenCheck {
+                name: "work".into(),
+                health,
+                days_left: 12,
+                in_force: true,
+                account: None,
+            }],
+            adopted: None,
+        };
+        assert!(with(TokenHealth::ExpiringSoon).needs_attention());
+        assert!(with(TokenHealth::Expired).needs_attention());
+        assert!(!with(TokenHealth::Ok).needs_attention());
+        // And never as something a retry fixes.
+        assert!(!with(TokenHealth::Expired).worth_retrying_sooner());
+    }
+
+    fn who(email: &str, uuid: &str) -> AccountIdentity {
+        AccountIdentity {
+            email: Some(email.into()),
+            account_uuid: Some(uuid.into()),
+            ..Default::default()
+        }
+    }
+
+    fn named(s: &str) -> ProfileName {
+        crate::validate::validate_profile_name(s).unwrap()
+    }
+
+    /// The state two real machines sat in for two months: the pointer on
+    /// 'pepa', 'karel' logged in, and 'karel''s own copy running out.
+    #[test]
+    fn a_stale_pointer_moves_to_the_profile_the_live_login_is() {
+        let owners = [
+            (named("karel"), who("k@x", "uuid-k")),
+            (named("pepa"), who("p@x", "uuid-p")),
+        ];
+        let live = who("k@x", "uuid-k");
+        assert_eq!(
+            adoption_target(Some(&named("pepa")), &live, &owners),
+            Some(named("karel"))
+        );
+        // No pointer at all: the same answer.
+        assert_eq!(adoption_target(None, &live, &owners), Some(named("karel")));
+    }
+
+    #[test]
+    fn the_pointer_stays_unless_it_is_shown_wrong() {
+        let owners = [
+            (named("karel"), who("k@x", "uuid-k")),
+            (named("pepa"), AccountIdentity::default()),
+        ];
+        let live = who("k@x", "uuid-k");
+        // Already right.
+        assert_eq!(adoption_target(Some(&named("karel")), &live, &owners), None);
+        // The pointer's own account is unknown, so it cannot be shown wrong.
+        assert_eq!(adoption_target(Some(&named("pepa")), &live, &owners), None);
+        // Nothing is known about who is logged in.
+        assert_eq!(
+            adoption_target(Some(&named("pepa")), &AccountIdentity::default(), &owners),
+            None
+        );
+    }
+
+    #[test]
+    fn two_profiles_of_the_same_account_are_not_guessed_between() {
+        let owners = [
+            (named("karel"), who("k@x", "uuid-k")),
+            (named("karel2"), who("k@x", "uuid-k")),
+            (named("pepa"), who("p@x", "uuid-p")),
+        ];
+        assert_eq!(
+            adoption_target(Some(&named("pepa")), &who("k@x", "uuid-k"), &owners),
+            None
+        );
+    }
+
+    #[test]
+    fn a_live_account_nobody_saved_moves_nothing() {
+        let owners = [(named("pepa"), who("p@x", "uuid-p"))];
+        assert_eq!(
+            adoption_target(Some(&named("pepa")), &who("z@x", "uuid-z"), &owners),
+            None
+        );
     }
 
     /// This happened on a real machine, not in theory.
@@ -1747,6 +2018,8 @@ mod tests {
         let report = |d: Decision| RefreshReport {
             status: "ran".into(),
             profiles: vec![line(d)],
+            tokens: Vec::new(),
+            adopted: None,
         };
 
         for persistent in [Decision::NeedsLogin, Decision::ExpiringSoon] {

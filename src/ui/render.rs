@@ -18,7 +18,12 @@ use crate::ops::simple::{
     CurrentReport, Listing, PointerNote, ProfileRow, SaveReport, ScheduleSetup,
 };
 use crate::ops::switch::{OutgoingSync, SwitchReport};
+use crate::ops::token::{
+    AddReport, InForce, OffReport, PushReport, TokenOverview, TokenRemoveReport, TokenRow,
+    UseReport,
+};
 use crate::schedule::{Backend, Health, RenderedFile, State, Warning};
+use crate::token::TokenHealth;
 
 /// Every block is indented by this much. The left margin is what makes a
 /// terminal read as laid out rather than dumped.
@@ -149,6 +154,39 @@ pub fn current(theme: &Theme, r: &CurrentReport) {
     }
     println!("{ident}");
     println!();
+
+    // First, because when there is one it is what actually runs: the login
+    // below it is bypassed, and reading that one first is how someone ends
+    // up renewing the wrong thing.
+    if let Some(t) = &r.token {
+        let mut f = Fields::new();
+        match &t.name {
+            Some(name) => {
+                let mut value = paint(ACCENT, name);
+                if let Some(account) = &t.account {
+                    value.push_str(&format!("   {}", paint(VALUE, account)));
+                }
+                if let (Some(days), Some(health)) = (t.days_left, t.health) {
+                    value.push_str(&format!(
+                        "   {}",
+                        paint(token_style(health), &token_left(days))
+                    ));
+                }
+                f.add("Token", value);
+            }
+            None => {
+                f.add("Token", paint(WARN, "one ccred has not stored"));
+            }
+        }
+        println!("{}", f.render(PAD));
+        callout(
+            MUTED,
+            g.bullet,
+            "every `claude` on this machine runs on this token; the login below is not used",
+            &[],
+        );
+        println!();
+    }
 
     if r.logged_in {
         let mut f = Fields::new();
@@ -360,7 +398,8 @@ fn desktop_switch_note(
 pub fn list(theme: &Theme, listing: &Listing, pointer: Option<&PointerNote>) {
     let g = theme.glyphs;
     let rows = &listing.profiles;
-    if rows.is_empty() && listing.desktop.is_empty() {
+    let tokens = &listing.tokens;
+    if rows.is_empty() && listing.desktop.is_empty() && tokens.rows.is_empty() {
         println!();
         callout(
             MUTED,
@@ -372,27 +411,43 @@ pub fn list(theme: &Theme, listing: &Listing, pointer: Option<&PointerNote>) {
         println!();
         return;
     }
-    // Two tables, each with a heading. Without them the second reads as a
-    // second header row of a broken first one -- and the pointer note, which
-    // is about the Claude Code half, came between them.
-    let both = !rows.is_empty() && !listing.desktop.is_empty();
+    // Several tables, each with a heading. Without them the second reads as
+    // a second header row of a broken first one -- and the pointer note,
+    // which is about the Claude Code half, came between them.
+    let tables = [
+        !rows.is_empty(),
+        !listing.desktop.is_empty(),
+        !tokens.rows.is_empty(),
+    ]
+    .into_iter()
+    .filter(|t| *t)
+    .count();
+    let headed = tables > 1;
     if rows.is_empty() {
         println!();
         callout(MUTED, g.bullet, "no Claude Code profiles", &[]);
     } else {
-        if both {
+        if headed {
             println!();
             println!("{}", heading(theme, PAD, "Claude Code"));
         }
         profile_table(theme, rows);
     }
     if !listing.desktop.is_empty() {
-        if both {
+        if headed {
             println!();
             println!("{}", heading(theme, PAD, "Claude Desktop"));
         }
         desktop_table(theme, &listing.desktop);
     }
+    if !tokens.rows.is_empty() {
+        if headed {
+            println!();
+            println!("{}", heading(theme, PAD, "Long-lived tokens"));
+        }
+        token_table(theme, &tokens.rows);
+    }
+    in_force_note(theme, tokens);
     pointer_note(theme, pointer);
     println!();
 }
@@ -1082,7 +1137,18 @@ fn refresh_report(theme: &Theme, r: &RefreshReport, done: bool) {
         return;
     }
     if r.profiles.is_empty() {
-        callout(MUTED, g.bullet, "no profiles to refresh", &[]);
+        if r.tokens.is_empty() {
+            callout(MUTED, g.bullet, "no profiles to refresh", &[]);
+        } else {
+            callout(
+                MUTED,
+                g.bullet,
+                "a long-lived token is in force, so the logins were left alone",
+                &[],
+            );
+            println!();
+            refresh_tokens(theme, r);
+        }
         println!();
         return;
     }
@@ -1120,12 +1186,16 @@ fn refresh_report(theme: &Theme, r: &RefreshReport, done: bool) {
     let logins = count(Decision::NeedsLogin);
     let broken = count(Decision::Broken) + count(Decision::Blocked);
     // A mirror that found nothing new wrote nothing, so it is not an update.
+    // `ends_with`: a run that moved the pointer says so ahead of it.
     let moved = r
         .profiles
         .iter()
         .filter(|p| match p.decision {
             Decision::Refresh => true,
-            Decision::MirrorActive => p.detail.as_deref() != Some("unchanged"),
+            Decision::MirrorActive => !p
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.ends_with("unchanged")),
             _ => false,
         })
         .count();
@@ -1151,6 +1221,479 @@ fn refresh_report(theme: &Theme, r: &RefreshReport, done: bool) {
     }
     println!("{PAD}{summary}");
     println!();
+    if !r.tokens.is_empty() {
+        refresh_tokens(theme, r);
+        println!();
+    }
+}
+
+/// The token half of a refresh: how long each has left.
+fn refresh_tokens(theme: &Theme, r: &RefreshReport) {
+    let g = theme.glyphs;
+    let mut t = Table::new(&[
+        ("TOKEN", Align::Left),
+        ("RESULT", Align::Left),
+        ("LEFT", Align::Right),
+    ]);
+    for c in &r.tokens {
+        let gutter = " ".repeat(g.active.chars().count());
+        let name = if c.in_force {
+            Cell::new(format!("{} {}", g.active, c.name), ACCENT)
+        } else {
+            Cell::new(format!("{gutter} {}", c.name), NAME)
+        };
+        t.row(vec![
+            name,
+            Cell::new(
+                token_state_word(c.health, c.in_force),
+                token_style(c.health),
+            ),
+            Cell::new(format!("{}d", c.days_left), token_style(c.health)),
+        ]);
+        if c.health.needs_attention() {
+            t.note(renew_hint(&c.name));
+        }
+    }
+    println!("{}", t.render(theme, PAD));
+    let due = r
+        .tokens
+        .iter()
+        .filter(|c| c.health.needs_attention())
+        .count();
+    if due > 0 {
+        println!();
+        println!(
+            "{PAD}{}",
+            paint(
+                WARN,
+                &plural(due, "token needs renewing", "tokens need renewing")
+            )
+        );
+    }
+}
+
+/// What to do about a token that is running out, as one sentence.
+fn renew_hint(name: &str) -> String {
+    format!(
+        "renew: `claude setup-token`, then `ccred token add {name}` and `ccred token push {name} <hosts>`"
+    )
+}
+
+// --- tokens ----------------------------------------------------------------
+
+fn token_style(health: TokenHealth) -> anstyle::Style {
+    match health {
+        TokenHealth::Ok => OK,
+        TokenHealth::ExpiringSoon => WARN,
+        TokenHealth::Expired => ERR,
+    }
+}
+
+fn token_state_word(health: TokenHealth, in_force: bool) -> &'static str {
+    match (health, in_force) {
+        (TokenHealth::Ok, true) => "in force",
+        (TokenHealth::Ok, false) => "ok",
+        (TokenHealth::ExpiringSoon, _) => "expiring",
+        (TokenHealth::Expired, _) => "expired",
+    }
+}
+
+fn token_left(days: i64) -> String {
+    match days {
+        d if d < 0 => "expired".to_string(),
+        1 => "1 day left".to_string(),
+        d => format!("{d} days left"),
+    }
+}
+
+fn token_table(theme: &Theme, rows: &[TokenRow]) {
+    let g = theme.glyphs;
+    let now = crate::store::now_ms();
+    let mut t = Table::new(&[
+        ("TOKEN", Align::Left),
+        ("ACCOUNT", Align::Left),
+        ("YEAR", Align::Left),
+        ("LEFT", Align::Right),
+        ("ADDED", Align::Right),
+        ("STATE", Align::Left),
+    ]);
+    for r in rows {
+        let gutter = " ".repeat(g.active.chars().count());
+        let name = if r.in_force {
+            Cell::new(format!("{} {}", g.active, r.name), ACCENT)
+        } else {
+            Cell::new(format!("{gutter} {}", r.name), NAME)
+        };
+        t.row(vec![
+            name,
+            Cell::plain(r.account.as_deref().unwrap_or("-")),
+            Cell::new(
+                meter(theme, r.days_left, crate::token::LIFETIME_DAYS, METER_CELLS),
+                token_style(r.health),
+            ),
+            Cell::new(format!("{}d", r.days_left), token_style(r.health)),
+            Cell::new(ago(r.added_at_ms, now), MUTED),
+            Cell::new(
+                token_state_word(r.health, r.in_force),
+                token_style(r.health),
+            ),
+        ]);
+        if r.health.needs_attention() {
+            t.note(renew_hint(&r.name));
+        }
+    }
+    println!();
+    println!("{}", t.render(theme, PAD));
+}
+
+/// Which token is in force, said where the table cannot say it.
+fn in_force_note(theme: &Theme, o: &TokenOverview) {
+    let g = theme.glyphs;
+    if let Some(why) = &o.settings_error {
+        println!();
+        callout(
+            ERR,
+            g.err,
+            "Claude Code's settings.json cannot be read",
+            &[why, "whether a long-lived token is in force is unknown"],
+        );
+        return;
+    }
+    match &o.in_force {
+        InForce::Stored { name } => {
+            println!();
+            callout(
+                MUTED,
+                g.bullet,
+                &format!("'{name}' is in force: every `claude` here runs on it, not on a login"),
+                &[],
+            );
+        }
+        InForce::Unknown => {
+            println!();
+            callout(
+                WARN,
+                g.warn,
+                "settings.json puts a long-lived token in force that ccred has not stored",
+                &["`ccred token add <name>` and paste it, so its expiry is watched"],
+            );
+        }
+        InForce::None if !o.rows.is_empty() => {
+            println!();
+            callout(
+                MUTED,
+                g.bullet,
+                "none is in force; Claude Code uses its login",
+                &["`ccred token use <name>` puts one in force"],
+            );
+        }
+        InForce::None => {}
+    }
+}
+
+pub fn token_list(theme: &Theme, o: &TokenOverview) {
+    if o.rows.is_empty() {
+        println!();
+        callout(
+            MUTED,
+            theme.glyphs.bullet,
+            "no long-lived tokens",
+            &["run `claude setup-token`, then `ccred token add <name>` and paste what it prints"],
+        );
+    } else {
+        token_table(theme, &o.rows);
+    }
+    in_force_note(theme, o);
+    println!();
+}
+
+/// Asked on stderr, so `--json` output stays clean.
+pub fn token_prompt() {
+    eprintln!();
+    eprintln!(
+        "{PAD}{}",
+        paint(
+            VALUE,
+            "Paste the token `claude setup-token` printed, then press Enter:"
+        )
+    );
+}
+
+pub fn token_added(theme: &Theme, r: &AddReport) {
+    let g = theme.glyphs;
+    println!();
+    let head = if r.replaced {
+        format!("'{}' replaced", r.name)
+    } else {
+        format!("'{}' stored", r.name)
+    };
+    let mut body = Vec::new();
+    if let Some(account) = &r.account {
+        body.push(format!("account: {account}"));
+    }
+    body.push(token_left(r.days_left));
+    let refs: Vec<&str> = body.iter().map(String::as_str).collect();
+    callout(OK, g.ok, &head, &refs);
+    match &r.used {
+        Some(u) => {
+            println!();
+            used_callout(theme, u);
+        }
+        None => {
+            println!();
+            callout(
+                MUTED,
+                g.bullet,
+                &format!("`ccred token use {}` puts it in force", r.name),
+                &[],
+            );
+        }
+    }
+    println!();
+}
+
+fn used_callout(theme: &Theme, r: &UseReport) {
+    let g = theme.glyphs;
+    let mut body = vec![
+        "every `claude` started on this machine from now on runs on it".to_string(),
+        format!("written to {}", r.settings_file),
+    ];
+    match &r.previous {
+        InForce::Stored { name } if name != &r.name => {
+            body.push(format!("in place of '{name}'"));
+        }
+        InForce::Unknown => body.push("in place of a token ccred had not stored".to_string()),
+        _ => {}
+    }
+    let refs: Vec<&str> = body.iter().map(String::as_str).collect();
+    callout(OK, g.ok, &format!("'{}' is in force", r.name), &refs);
+    running_note(theme, &r.running);
+}
+
+/// Sessions already running started with the old credentials and keep them.
+fn running_note(theme: &Theme, running: &[u32]) {
+    if running.is_empty() {
+        return;
+    }
+    println!();
+    callout(
+        WARN,
+        theme.glyphs.warn,
+        &format!(
+            "{} already running keep what they started with",
+            plural(running.len(), "Claude Code session", "Claude Code sessions")
+        ),
+        &["restart them to use the change"],
+    );
+}
+
+pub fn token_used(theme: &Theme, r: &UseReport) {
+    println!();
+    used_callout(theme, r);
+    println!();
+}
+
+pub fn token_off(theme: &Theme, r: &OffReport) {
+    let g = theme.glyphs;
+    println!();
+    match &r.previous {
+        InForce::None => callout(
+            MUTED,
+            g.bullet,
+            "no long-lived token was in force",
+            &["Claude Code uses its login, as it already did"],
+        ),
+        InForce::Stored { name } => callout(
+            OK,
+            g.ok,
+            &format!("'{name}' is no longer in force"),
+            &[
+                "Claude Code uses its login again; `ccred current` says which",
+                "the token stays stored for `ccred token use`",
+            ],
+        ),
+        InForce::Unknown => callout(
+            OK,
+            g.ok,
+            "the long-lived token is out of settings.json",
+            &["Claude Code uses its login again; `ccred current` says which"],
+        ),
+    }
+    running_note(theme, &r.running);
+    println!();
+}
+
+pub fn token_removed(theme: &Theme, r: &TokenRemoveReport) {
+    println!();
+    callout(
+        OK,
+        theme.glyphs.ok,
+        &format!("'{}' forgotten", r.name),
+        &["the token itself stays valid until it runs out; nothing here revokes it"],
+    );
+    println!();
+}
+
+pub fn token_pushed(theme: &Theme, r: &PushReport) {
+    let g = theme.glyphs;
+    let mut t = Table::new(&[("MACHINE", Align::Left), ("RESULT", Align::Left)]);
+    for o in &r.targets {
+        if o.ok {
+            t.row(vec![
+                Cell::new(&o.target, NAME),
+                Cell::new(format!("{} '{}' stored", g.ok, r.name), OK),
+            ]);
+        } else {
+            t.row(vec![
+                Cell::new(&o.target, NAME),
+                Cell::new(format!("{} not copied", g.err), ERR),
+            ]);
+            if let Some(why) = &o.error {
+                t.note(why);
+            }
+        }
+    }
+    println!();
+    println!("{}", t.render(theme, PAD));
+    let failed = r.targets.iter().filter(|o| !o.ok).count();
+    println!();
+    if failed == 0 {
+        println!(
+            "{PAD}{}",
+            paint(
+                MUTED,
+                &format!(
+                    "{} now {}",
+                    plural(r.targets.len(), "machine", "machines"),
+                    if r.targets.len() == 1 {
+                        "has it"
+                    } else {
+                        "have it"
+                    }
+                )
+            )
+        );
+    } else {
+        println!(
+            "{PAD}{}",
+            paint(ERR, &plural(failed, "machine failed", "machines failed"))
+        );
+    }
+    println!();
+}
+
+// --- notify ------------------------------------------------------------------
+
+/// The notice for a scheduled run that needs a person, or `None` when it
+/// does not. Rendered here like every other output, so the rule that no
+/// output contains a token is audited in one file.
+pub fn notification(r: &RefreshReport, host: &str) -> Option<crate::notify::Message> {
+    if !r.needs_attention() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut urgent = false;
+    for t in &r.tokens {
+        match t.health {
+            TokenHealth::Ok => {}
+            TokenHealth::ExpiringSoon => lines.push(format!(
+                "Token '{}' runs out in {} days. {}.",
+                t.name,
+                t.days_left,
+                capitalise(&renew_hint(&t.name))
+            )),
+            TokenHealth::Expired => {
+                urgent |= t.in_force;
+                lines.push(format!(
+                    "Token '{}' has run out. {}.",
+                    t.name,
+                    capitalise(&renew_hint(&t.name))
+                ));
+            }
+        }
+    }
+    for p in &r.profiles {
+        let what = match p.decision {
+            Decision::NeedsLogin => {
+                urgent = true;
+                "needs a login"
+            }
+            Decision::ExpiringSoon => "is about to need a login",
+            Decision::Broken | Decision::Blocked => "needs attention",
+            _ => continue,
+        };
+        let mut line = format!("Login '{}' {what}.", p.name);
+        if let Some(d) = &p.detail {
+            line.push(' ');
+            line.push_str(&capitalise(d));
+            if !line.ends_with('.') {
+                line.push('.');
+            }
+        }
+        lines.push(line);
+    }
+    Some(crate::notify::Message {
+        title: format!("ccred on {host}"),
+        body: lines.join("\n"),
+        priority: if urgent { 4 } else { 3 },
+    })
+}
+
+fn capitalise(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+pub fn notify_status(theme: &Theme, config: Option<&crate::notify::NotifyConfig>) {
+    println!();
+    match config {
+        Some(c) => callout(
+            OK,
+            theme.glyphs.ok,
+            &format!("notices go to {}", crate::notify::describe(&c.url)),
+            &["sent by a scheduled run that needs you; `ccred notify test` sends one now"],
+        ),
+        None => callout(
+            MUTED,
+            theme.glyphs.bullet,
+            "notices are off",
+            &["`ccred notify set https://ntfy.sh/<your-topic>` turns them on"],
+        ),
+    }
+    println!();
+}
+
+pub fn notify_off(theme: &Theme, was_on: bool) {
+    println!();
+    if was_on {
+        callout(OK, theme.glyphs.ok, "notices are off", &[]);
+    } else {
+        callout(MUTED, theme.glyphs.bullet, "notices were already off", &[]);
+    }
+    println!();
+}
+
+pub fn notify_sent(theme: &Theme, result: &Result<(), String>) {
+    println!();
+    match result {
+        Ok(()) => callout(OK, theme.glyphs.ok, "test notice sent", &[]),
+        Err(why) => callout(
+            ERR,
+            theme.glyphs.err,
+            "the test notice was not sent",
+            &[why],
+        ),
+    }
+    println!();
+}
+
+/// A notice a scheduled run could not send. Said, never fatal: the run's
+/// own result is already in the log and the exit code.
+pub fn notify_failed(theme: &Theme, why: &str) {
+    warning(theme, &format!("the notice was not sent; {why}"));
 }
 
 // --- schedule -------------------------------------------------------------

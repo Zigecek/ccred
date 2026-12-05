@@ -7,11 +7,12 @@
 use anstream::println;
 use clap::Parser;
 
-use ccred::cli::{Cli, Command, ScheduleAction};
+use ccred::cli::{Cli, Command, NotifyAction, ScheduleAction, TokenAction};
 use ccred::desktop::Handle;
 use ccred::error::ExitCode;
 use ccred::ops::{
-    Ctx, desktop as desktop_ops, doctor, refresh, schedule as sched_ops, simple, switch, uninstall,
+    Ctx, desktop as desktop_ops, doctor, refresh, schedule as sched_ops, simple, switch,
+    token as token_ops, uninstall,
 };
 use ccred::ui::{Theme, render};
 use ccred::validate::validate_profile_name;
@@ -206,6 +207,16 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
             } else {
                 render::refresh(theme, &report);
             }
+            // Only a scheduled run notifies: someone who typed the command
+            // is already reading its answer.
+            if opts.if_older_than_ms.is_some()
+                && let Some(message) = render::notification(&report, &ccred::notify::host_name())
+                && let Ok(Some(config)) = ccred::notify::load(ctx.paths())
+                && let Err(why) = ccred::notify::send(&config, &message)
+                && !cli.json
+            {
+                render::notify_failed(theme, &why);
+            }
             // A scheduler must be able to tell "nothing to do" from "a person
             // is needed". Transient trouble stays at 0 on purpose, so a lost
             // network connection does not paint the unit red.
@@ -214,6 +225,165 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
             } else {
                 ExitCode::Ok
             })
+        }
+
+        Some(Command::Token(args)) => match &args.action {
+            TokenAction::Add {
+                name,
+                stdin,
+                account,
+                days,
+                use_now,
+                force,
+            } => {
+                let name = validate_profile_name(name)?;
+                let input = read_token(*stdin)?;
+                let report = token_ops::add(
+                    &ctx,
+                    &name,
+                    &input,
+                    &token_ops::AddOptions {
+                        account: account.clone(),
+                        lifetime_days: *days,
+                        use_now: *use_now,
+                        force: *force,
+                    },
+                )?;
+                if cli.json {
+                    print_json(&report);
+                } else {
+                    render::token_added(theme, &report);
+                }
+                Ok(ExitCode::Ok)
+            }
+            TokenAction::Use { name, force } => {
+                let name = validate_profile_name(name)?;
+                let report = token_ops::use_token(&ctx, &name, *force)?;
+                if cli.json {
+                    print_json(&report);
+                } else {
+                    render::token_used(theme, &report);
+                }
+                Ok(ExitCode::Ok)
+            }
+            TokenAction::Off => {
+                let report = token_ops::off(&ctx)?;
+                if cli.json {
+                    print_json(&report);
+                } else {
+                    render::token_off(theme, &report);
+                }
+                Ok(ExitCode::Ok)
+            }
+            TokenAction::List => {
+                let overview = token_ops::overview(&ctx);
+                if cli.json {
+                    print_json(&overview);
+                } else {
+                    render::token_list(theme, &overview);
+                }
+                Ok(ExitCode::Ok)
+            }
+            TokenAction::Rm { name } => {
+                let name = validate_profile_name(name)?;
+                let report = token_ops::remove(&ctx, &name)?;
+                if cli.json {
+                    print_json(&report);
+                } else {
+                    render::token_removed(theme, &report);
+                }
+                Ok(ExitCode::Ok)
+            }
+            TokenAction::Push {
+                name,
+                targets,
+                use_there,
+                remote_ccred,
+            } => {
+                let name = validate_profile_name(name)?;
+                let report = token_ops::push(
+                    &ctx,
+                    &name,
+                    targets,
+                    &token_ops::PushOptions {
+                        use_there: *use_there,
+                        remote_ccred,
+                    },
+                )?;
+                if cli.json {
+                    print_json(&report);
+                } else {
+                    render::token_pushed(theme, &report);
+                }
+                Ok(if report.all_ok() {
+                    ExitCode::Ok
+                } else {
+                    ExitCode::Internal
+                })
+            }
+        },
+
+        Some(Command::Notify(args)) => {
+            match args.action.as_ref().unwrap_or(&NotifyAction::Status) {
+                NotifyAction::Set { url } => {
+                    let config = ccred::notify::NotifyConfig { url: url.clone() };
+                    ccred::notify::save(ctx.paths(), &config)?;
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "url": ccred::notify::describe(&config.url)
+                        }));
+                    } else {
+                        render::notify_status(theme, Some(&config));
+                    }
+                    Ok(ExitCode::Ok)
+                }
+                NotifyAction::Off => {
+                    let was_on = ccred::notify::clear(ctx.paths())?;
+                    if cli.json {
+                        print_json(&serde_json::json!({ "was_on": was_on }));
+                    } else {
+                        render::notify_off(theme, was_on);
+                    }
+                    Ok(ExitCode::Ok)
+                }
+                NotifyAction::Status => {
+                    let config = ccred::notify::load(ctx.paths())?;
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "url": config.as_ref().map(|c| ccred::notify::describe(&c.url))
+                        }));
+                    } else {
+                        render::notify_status(theme, config.as_ref());
+                    }
+                    Ok(ExitCode::Ok)
+                }
+                NotifyAction::Test => {
+                    let Some(config) = ccred::notify::load(ctx.paths())? else {
+                        return Err(ccred::CcredError::NotConfigured(
+                            "no notification URL is set; `ccred notify set <url>` first".into(),
+                        ));
+                    };
+                    let result = ccred::notify::send(
+                        &config,
+                        &ccred::notify::Message {
+                            title: format!("ccred on {}", ccred::notify::host_name()),
+                            body: "Test notice: a scheduled run that needs you will post here."
+                                .into(),
+                            priority: 3,
+                        },
+                    );
+                    if cli.json {
+                        print_json(&serde_json::json!({ "sent": result.is_ok() }));
+                    } else {
+                        render::notify_sent(theme, &result);
+                    }
+                    Ok(if result.is_ok() {
+                        ExitCode::Ok
+                    } else {
+                        ExitCode::Internal
+                    })
+                }
+            }
         }
 
         Some(Command::Schedule(args)) => {
@@ -369,6 +539,27 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
             Ok(ExitCode::Usage)
         }
     }
+}
+
+/// The token, typed at a prompt or piped in.
+///
+/// Held in a `Zeroizing` buffer: it is the raw token until `parse_input`
+/// wraps it, and a plain `String` would leave it in freed memory.
+fn read_token(from_stdin: bool) -> ccred::Result<zeroize::Zeroizing<String>> {
+    use std::io::{IsTerminal, Read};
+    let mut text = zeroize::Zeroizing::new(String::new());
+    let interactive = !from_stdin && std::io::stdin().is_terminal();
+    let read = if interactive {
+        render::token_prompt();
+        std::io::stdin().read_line(&mut text).map(|_| ())
+    } else {
+        std::io::stdin().read_to_string(&mut text).map(|_| ())
+    };
+    read.map_err(|source| ccred::CcredError::Io {
+        path: std::path::PathBuf::from("<stdin>"),
+        source,
+    })?;
+    Ok(text)
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {

@@ -29,6 +29,16 @@ in, and every rotated token inherits it -- so refreshing cannot postpone it,
 and when it arrives only a new login will do. What refreshing keeps is the
 token in active use, which is the part a schedule can actually influence.
 
+**If you would rather log in once a year.** That ceiling is about thirty days
+-- a login made on 2026-12-05 reported its end as 2027-01-04 -- and a login's
+refresh token is single-use, so one login cannot be shared between machines
+either: two accounts on four machines is eight logins a month. `claude
+setup-token` prints a token that lasts a year and rotates nothing, so the
+same token works on every machine at once. `ccred token` stores it, puts it
+in force for every `claude` on the machine, copies it to your other machines
+over ssh, and warns a month before it runs out -- one login a year per
+account, total. See [Long-lived tokens](#long-lived-tokens).
+
 ## Install
 
 ### Windows: Scoop
@@ -135,12 +145,18 @@ ccred list                saved profiles and how much refresh window each has
 ccred save <name>         store what is logged in: Claude Code as <name>,
                           Claude Desktop as <name>-desktop
 ccred switch <name>       make a saved profile the active account
+ccred token add <name>    store a year-long token from `claude setup-token`
+ccred token use <name>    put it in force for every `claude` on this machine
+ccred token push <name> <host>...  copy it to other machines over ssh
+ccred token list          stored tokens, how long each has left, which is in force
+ccred token off           go back to the login
 ccred rename <old> <new>  give a profile another name
 ccred rm <name>           delete a profile (--purge deletes its copies too)
 ccred restore <name>      put a profile's credentials back, or the profile itself
 ccred refresh             keep stored profiles from expiring (--dry-run to just look)
 ccred schedule install    run that refresh automatically, twice a week
 ccred schedule status     is it registered, and when does it next run
+ccred notify set <url>    post a notice when a scheduled run needs you (ntfy)
 ccred doctor              check for anything quietly wrong
 ccred log                 what past refreshes decided, and which ones the timer started
 ccred uninstall           remove ccred from this machine
@@ -231,6 +247,66 @@ has a profile of its own, `work-desktop`, switched separately; see below.
 Sessions themselves are ordinary transcripts under `~/.claude/projects/`
 whichever way they were opened, so a Desktop conversation can be continued
 under the switched account with `claude --resume` from a terminal.
+
+When the pointer and the login drift apart -- someone ran `claude /login` as
+another saved account without `ccred switch` -- a refresh moves the pointer
+to the profile the live login is, and says so. It used to refuse to copy the
+login anywhere, every run, while the profile that *was* that account's ran
+out with its login still good. It moves only on certainty: the pointer's own
+account has to be known and different, and exactly one saved profile has to
+be the live account.
+
+### Long-lived tokens
+
+```sh
+claude setup-token                  # opens the browser once; prints a token
+ccred token add work --use          # paste it; every `claude` here now runs on it
+ccred token push work vps nas pi    # the same token on three more machines
+```
+
+The token goes into `env` in Claude Code's `settings.json`
+(`CLAUDE_CODE_OAUTH_TOKEN`), which Claude Code applies to every session it
+starts -- a shell, an editor, a terminal multiplexer, a scheduled job -- and
+which outranks the login. Other settings in the file are left as they were,
+and the file becomes private (0600) once it holds a token. Sessions already
+running keep what they started with.
+
+What a token does not do, per Claude Code's documentation: Remote Control
+sessions and fetching claude.ai connectors need a login. Everything that runs
+on the subscription -- the CLI, agents, `claude -p` -- works.
+
+- `ccred token push` sends the token on ssh's stdin into `ccred token add
+  --stdin` on the other machine: never on a command line, never in a
+  temporary file. `--use` puts it in force there too; `--remote-ccred PATH`
+  is for a machine where `ccred` is not on the PATH an ssh command gets.
+- **Renewing** is the same command again: `claude setup-token`, then `ccred
+  token add work` -- adding under the name in force puts the new token in
+  force as well -- and `ccred token push work ...`.
+- **A month before** a token runs out, `refresh` exits 4 and says so, `doctor`
+  warns, and with [notices](#notices) set up, your phone does.
+- With a token in force, `refresh` leaves the logins alone (a probe would run
+  on the token and exchange nothing) and `doctor` reports an expired login as
+  context rather than an error.
+- `ccred token off` takes it out of `settings.json`; the login is used again.
+  On macOS, Claude Code deletes the Keychain login when the variable is set,
+  so `token use` there asks for `--force` and `token off` then needs
+  `claude auth login`.
+
+### Notices
+
+```sh
+ccred notify set https://ntfy.sh/<a-topic-only-you-know>
+ccred notify test
+```
+
+A scheduled run that needs a person -- a login lapsing, a token a month from
+running out, a broken profile -- says so in its log and its exit code, and
+both are read by nobody until something has gone wrong. With a URL set it
+also POSTs a notice there: ntfy.sh, a self-hosted ntfy (append
+`?auth=<token>` for a protected topic), or anything that takes a plain POST.
+It is sent with `curl`; only the host of the URL is ever printed, since the
+topic is what keeps a public ntfy topic private. A run you start by hand does
+not notify: you are already reading its answer.
 
 ### Claude Desktop
 
@@ -396,13 +472,16 @@ often:
 - **"Claude Code is authenticating from CLAUDE_CODE_OAUTH_TOKEN"** (or
   `ANTHROPIC_API_KEY`, or a Bedrock/Vertex variable). Claude Code then
   ignores the credential file, which ages out while everything appears to
-  work. `ccred` manages file-based logins only: unset the variable, including
-  in your shell's startup file, and log in normally.
+  work. Set in the shell, it is outside what `ccred` manages: unset it,
+  including in your shell's startup file, and either log in normally or let
+  `ccred token use` put the token in `settings.json`, where its expiry is
+  watched.
 - **"the active profile is not the account that is logged in"**, or **"the
   live credentials are the ones stored as profile X"**. The pointer and
   reality have drifted apart -- usually after logging in without saving.
-  `ccred switch <name>` to the profile you meant, or `ccred save <name>` for
-  the account that is logged in now.
+  When the live account is a saved profile, the next refresh moves the
+  pointer by itself; otherwise `ccred switch <name>` to the profile you
+  meant, or `ccred save <name>` for the account that is logged in now.
 - **A profile that says `blocked`.** Something a person has to settle;
   the line underneath says which. Re-running the refresh will not change it.
 - **"no `claude` binary to refresh with".** Switching profiles does not need
@@ -436,11 +515,11 @@ For scripts and schedulers, each code means one thing to do:
 | 0 | Done, or nothing needed doing | nothing |
 | 1 | Internal error, or `uninstall` could not finish | read the message |
 | 2 | Usage error, or a confirmation was declined | fix the command |
-| 3 | No such profile, or a name that cannot be one | check `ccred list` |
-| 4 | `refresh` found something a person must handle: a login, a blocked or broken profile, no `claude` to refresh with, a deadline within five days | read the output; retrying soon will not help |
+| 3 | No such profile or token, or a name that cannot be one | check `ccred list` |
+| 4 | `refresh` found something a person must handle: a login, a blocked or broken profile, no `claude` to refresh with, a deadline within five days, a long-lived token within thirty | read the output; retrying soon will not help |
 | 6 | Busy: another process holds the credential store's lock, or another `ccred` is working on the profiles | retry shortly |
 | 7 | A write was refused as unsafe, or `doctor` found an error | stop and read the message |
-| 8 | Misconfigured: the scheduler cannot be used here | fix the setup |
+| 8 | Misconfigured: the scheduler cannot be used here, or `notify test` with no URL set | fix the setup |
 
 A lost network connection during `refresh` exits 0 on purpose, so a laptop
 that was offline does not mark the job as failed; the profile is retried on

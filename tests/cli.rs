@@ -142,6 +142,47 @@ impl Sandbox {
         )
     }
 
+    /// `run`, with `input` on stdin -- how a token is handed over.
+    fn run_stdin(&self, args: &[&str], input: &str) -> (String, String, i32) {
+        use std::io::Write;
+        let mut child = Command::cargo_bin("ccred")
+            .unwrap()
+            .args(args)
+            .env("HOME", self.path())
+            .env("USERPROFILE", self.path())
+            .env("LOCALAPPDATA", self.path().join("AppData").join("Local"))
+            .env("APPDATA", self.path().join("AppData").join("Roaming"))
+            .env("XDG_CONFIG_HOME", self.path().join(".config"))
+            .env_remove("CCRED_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            .env("NO_COLOR", "1")
+            .env("CCRED_UNICODE", "0")
+            .env("CCRED_NO_AUTO_SCHEDULE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+            out.status.code().unwrap_or(-1),
+        )
+    }
+
+    fn settings(&self) -> Option<serde_json::Value> {
+        let raw = std::fs::read(self.path().join(".claude").join("settings.json")).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap())
+    }
+
     /// Where Claude Desktop keeps its data directory, under this sandbox.
     fn desktop_dir(&self) -> std::path::PathBuf {
         if cfg!(target_os = "windows") {
@@ -1440,11 +1481,13 @@ fn the_commands_are_listed_in_the_order_they_are_used() {
             "list",
             "save",
             "switch",
+            "token",
             "rename",
             "rm",
             "restore",
             "refresh",
             "schedule",
+            "notify",
             "doctor",
             "uninstall",
             "log",
@@ -3800,6 +3843,9 @@ fn every_documented_command_speaks_json() {
         &["schedule", "status"],
         &["schedule", "install", "--dry-run"],
         &["uninstall", "--dry-run"],
+        &["token", "list"],
+        &["token", "off"],
+        &["notify"],
     ];
 
     for args in invocations {
@@ -4731,4 +4777,240 @@ fn a_desktop_name_is_refused_for_the_right_reason_everywhere() {
         !flat.contains("invalid profile name"),
         "the name is not the problem: {err}"
     );
+}
+
+// --- long-lived tokens -----------------------------------------------------
+
+/// What `claude setup-token` prints, in the shape every other token here has.
+const LONG_LIVED: &str = "sk-ant-oat01-SENTINELLONGLIVEDCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+
+/// The whole life of a token on one machine: stored, in force, listed,
+/// refused for deletion while in force, taken out, deleted.
+#[test]
+fn a_token_is_stored_put_in_force_and_taken_out_again() {
+    let sb = Sandbox::new();
+    // Someone else's settings, which must come through untouched.
+    std::fs::write(
+        sb.path().join(".claude").join("settings.json"),
+        "{\n  \"model\": \"opus\",\n  \"env\": {\"FOO\": \"bar\"}\n}\n",
+    )
+    .unwrap();
+
+    let (out, err, code) = sb.run_stdin(&["token", "add", "work", "--stdin"], LONG_LIVED);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(flat(&out).contains("'work' stored"), "{out}");
+    assert!(
+        sb.settings().unwrap()["env"]
+            .get("CLAUDE_CODE_OAUTH_TOKEN")
+            .is_none(),
+        "adding alone must not put it in force"
+    );
+
+    let (out, err, code) = sb.run(&["token", "use", "work"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(flat(&out).contains("'work' is in force"), "{out}");
+    let settings = sb.settings().unwrap();
+    assert_eq!(settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"], LONG_LIVED);
+    assert_eq!(settings["env"]["FOO"], "bar");
+    assert_eq!(settings["model"], "opus");
+
+    let (out, _, _) = sb.run(&["current"]);
+    assert!(flat(&out).contains("Token work"), "{out}");
+    assert!(flat(&out).contains("the login below is not used"), "{out}");
+
+    let (out, _, _) = sb.run(&["list"]);
+    assert!(flat(&out).contains("in force"), "{out}");
+
+    let (_, err, code) = sb.run(&["token", "rm", "work"]);
+    assert_eq!(code, 7, "the token in force must not be deleted: {err}");
+
+    let (out, err, code) = sb.run(&["token", "off"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(flat(&out).contains("no longer in force"), "{out}");
+    let settings = sb.settings().unwrap();
+    assert!(settings["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
+    assert_eq!(settings["env"]["FOO"], "bar", "other variables stay");
+
+    let (out, err, code) = sb.run(&["token", "rm", "work"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (out, _, _) = sb.run(&["token", "list"]);
+    assert!(flat(&out).contains("no long-lived tokens"), "{out}");
+}
+
+#[test]
+fn no_token_command_ever_prints_the_token() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    let mut outputs = vec![sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED)];
+    for args in [
+        vec!["token", "list"],
+        vec!["token", "list", "--json"],
+        vec!["token", "use", "work", "--json"],
+        vec!["current"],
+        vec!["current", "--json"],
+        vec!["list", "--json"],
+        vec!["doctor"],
+        vec!["doctor", "--json"],
+        vec!["refresh"],
+        vec!["refresh", "--json"],
+        vec!["refresh", "--dry-run", "--json"],
+        vec!["log", "--json"],
+    ] {
+        outputs.push(sb.run(&args));
+    }
+    for (out, err, _) in outputs {
+        for text in [&out, &err] {
+            assert!(
+                !text.contains("SENTINELLONGLIVED"),
+                "the token leaked: {text}"
+            );
+        }
+    }
+}
+
+/// Re-adding under the name in force is how a token is renewed, and the
+/// renewal has to reach settings.json -- or every session goes on using the
+/// token that is about to run out while the listing says all is well.
+#[test]
+fn renewing_the_token_in_force_puts_the_new_one_in_force() {
+    let sb = Sandbox::new();
+    sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED);
+    let renewed = LONG_LIVED.replace("CCCCCCCC", "DDDDDDDD");
+    let (out, err, code) = sb.run_stdin(&["token", "add", "work", "--stdin"], &renewed);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(flat(&out).contains("'work' replaced"), "{out}");
+    assert_eq!(
+        sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        renewed.as_str()
+    );
+}
+
+/// On a machine running on a token, the token's deadline is the only thing
+/// a schedule can usefully watch -- so it has to reach the exit code.
+#[test]
+fn a_token_running_out_makes_refresh_ask_for_a_person() {
+    let sb = Sandbox::new();
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--days", "10"],
+        LONG_LIVED,
+    );
+    let (out, err, code) = sb.run(&["refresh"]);
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(flat(&out).contains("logins were left alone"), "{out}");
+    assert!(flat(&out).contains("claude setup-token"), "{out}");
+
+    let (out, _, code) = sb.run(&["doctor"]);
+    assert!(flat(&out).contains("runs out in"), "{out}");
+    assert_ne!(
+        code, 7,
+        "a token running out is a warning, not an error: {out}"
+    );
+}
+
+/// With a token in force, an expired login is context: nothing runs on it.
+#[test]
+fn a_dead_login_under_a_token_is_not_an_error() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    // The live login and the profile, both long past their deadline.
+    sb.write_login(TOKEN_A, REFRESH_A, 1_000, "alice@example.com", "uuid-a");
+    let (_, _, code) = sb.run(&["doctor"]);
+    assert_eq!(code, 7, "without a token this is an error");
+
+    sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED);
+    let (out, _, code) = sb.run(&["doctor"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        flat(&out).contains("not in use: a long-lived token is in force"),
+        "{out}"
+    );
+}
+
+#[test]
+fn junk_is_not_stored_as_a_token() {
+    let sb = Sandbox::new();
+    for junk in ["", "\n", "null", "sk-ant-oat01-short"] {
+        let (_, err, code) = sb.run_stdin(&["token", "add", "work", "--stdin"], junk);
+        assert_ne!(code, 0, "{junk:?} was accepted: {err}");
+    }
+    let (out, _, _) = sb.run(&["token", "list"]);
+    assert!(flat(&out).contains("no long-lived tokens"), "{out}");
+}
+
+#[test]
+fn a_push_target_that_looks_like_an_option_is_refused() {
+    let sb = Sandbox::new();
+    sb.run_stdin(&["token", "add", "work", "--stdin"], LONG_LIVED);
+    let (out, err, code) = sb.run(&["token", "push", "work", "--", "-oProxyCommand=x"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(flat(&out).contains("cannot start with '-'"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_holding_a_token_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    sb.run_stdin(&["token", "add", "work", "--stdin", "--use"], LONG_LIVED);
+    let mode = std::fs::metadata(sb.path().join(".claude/settings.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "settings.json is {mode:o}");
+}
+
+// --- the pointer follows the login -----------------------------------------
+
+/// Two machines sat like this for two months: the pointer on one profile,
+/// the other profile's account logged in, every run `blocked`, and the
+/// logged-in account's own copy running out with its login still good.
+#[test]
+fn refresh_moves_a_stale_pointer_to_the_profile_the_live_login_is() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    sb.login_b();
+    sb.run(&["save", "personal"]);
+    // `claude /login` as alice again, with no `ccred switch`.
+    sb.login_a();
+
+    let (out, err, code) = sb.run(&["refresh"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(flat(&out).contains("now the active profile"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.path().join(".ccred/state/current"))
+            .unwrap()
+            .trim(),
+        "work"
+    );
+    let (out, _, _) = sb.run(&["current"]);
+    assert!(
+        !flat(&out).contains("the active profile is"),
+        "the mismatch is still reported: {out}"
+    );
+}
+
+// --- notices -------------------------------------------------------------------
+
+#[test]
+fn a_notification_url_is_kept_and_only_its_host_is_shown() {
+    let sb = Sandbox::new();
+    let (_, err, code) = sb.run(&["notify", "set", "not-a-url"]);
+    assert_eq!(code, 7, "{err}");
+
+    let (out, err, code) = sb.run(&[
+        "notify",
+        "set",
+        "https://ntfy.example.invalid/very-secret-topic?auth=xyz",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(flat(&out).contains("https://ntfy.example.invalid"), "{out}");
+    let (status, _, _) = sb.run(&["notify"]);
+    let (json, _, _) = sb.run(&["notify", "--json"]);
+    for text in [&out, &status, &json] {
+        assert!(!text.contains("very-secret-topic"), "{text}");
+        assert!(!text.contains("auth=xyz"), "{text}");
+    }
+    let (out, _, code) = sb.run(&["notify", "off"]);
+    assert_eq!(code, 0);
+    assert!(flat(&out).contains("notices are off"), "{out}");
 }
