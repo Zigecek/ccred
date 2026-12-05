@@ -358,6 +358,11 @@ impl Paths {
     pub fn notify_config(&self) -> PathBuf {
         self.ccred_home.join("notify.json")
     }
+
+    /// The other machines `setup` and `token push` copy tokens to.
+    pub fn machines_file(&self) -> PathBuf {
+        self.ccred_home.join("machines.json")
+    }
 }
 
 /// What Claude Code calls the variable that relocates the credential file.

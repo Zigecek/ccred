@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.1
+
+- **`ccred setup`: everything in one command.** For each saved login -- or
+  the accounts named -- it runs `claude setup-token`, says which account to
+  sign in as in the browser, and takes the token it prints; then stores them
+  all, puts one in force here, copies every token to the machines given with
+  `--to` (remembered, so a renewal a year later is `ccred setup` and nothing
+  else), puts the same one in force there wherever nothing is yet, and
+  registers the refresh schedule if there is none. Five commands per account
+  per machine became one per year.
+- **`switch` moves the token when a token is in force.** Then the token is
+  what Claude Code runs on, and swapping the login changed nothing that runs
+  -- and was refused while any session was open, which on a machine running
+  agents is always. A login profile and a token that share a name are now
+  one account switched with one command; a name with no token is refused
+  with the way out.
+- The notice and `doctor` say how to renew in one command: `ccred setup
+  <name>`.
+- `token push` with no machines copies to the remembered ones; `token add
+  --use-if-none` puts a token in force only where nothing is yet.
+
 ## 0.4.0
 
 - **Long-lived tokens: one login a year, on every machine.** A `/login`

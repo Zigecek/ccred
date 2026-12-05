@@ -1274,9 +1274,154 @@ fn refresh_tokens(theme: &Theme, r: &RefreshReport) {
 
 /// What to do about a token that is running out, as one sentence.
 fn renew_hint(name: &str) -> String {
-    format!(
-        "renew: `claude setup-token`, then `ccred token add {name}` and `ccred token push {name} <hosts>`"
-    )
+    format!("renew it with `ccred setup {name}`: one browser login, every machine updated")
+}
+
+// --- setup ------------------------------------------------------------------
+
+/// Before each account's browser login: which account it has to be.
+pub fn setup_account(theme: &Theme, n: usize, of: usize, name: &str, account: Option<&str>) {
+    let g = theme.glyphs;
+    println!();
+    println!(
+        "{}",
+        heading(theme, PAD, &format!("Account {n} of {of}: {name}"))
+    );
+    let who = account.unwrap_or(name);
+    callout(
+        ACCENT,
+        g.active,
+        &format!("a browser opens -- sign in to claude.ai as {who} and approve"),
+        &[
+            "already signed in there as another account? sign out of it first, or the token is that account's",
+            "then paste the token it prints here",
+        ],
+    );
+    println!();
+}
+
+/// Everything `setup` did, in one place.
+pub fn setup_done(
+    theme: &Theme,
+    tokens: &[AddReport],
+    in_force: &InForce,
+    machines: &[PushReport],
+    schedule: Option<&ScheduleSetup>,
+    notices: bool,
+) {
+    let g = theme.glyphs;
+    println!();
+    println!("{}", heading(theme, PAD, "Done"));
+    let mut t = Table::new(&[
+        ("TOKEN", Align::Left),
+        ("ACCOUNT", Align::Left),
+        ("LEFT", Align::Right),
+        ("HERE", Align::Left),
+    ]);
+    for r in tokens {
+        let here = match in_force {
+            InForce::Stored { name } if name == &r.name => Cell::new("in force", ACCENT),
+            _ => Cell::new("stored", MUTED),
+        };
+        t.row(vec![
+            Cell::new(&r.name, NAME),
+            Cell::plain(r.account.as_deref().unwrap_or("-")),
+            Cell::new(format!("{}d", r.days_left), OK),
+            here,
+        ]);
+    }
+    println!();
+    println!("{}", t.render(theme, PAD));
+
+    if !machines.is_empty() {
+        let mut t = Table::new(&[("MACHINE", Align::Left), ("RESULT", Align::Left)]);
+        let mut targets: Vec<&str> = Vec::new();
+        for p in machines {
+            for o in &p.targets {
+                if !targets.contains(&o.target.as_str()) {
+                    targets.push(&o.target);
+                }
+            }
+        }
+        for target in targets {
+            let outcomes: Vec<_> = machines
+                .iter()
+                .filter_map(|p| {
+                    p.targets
+                        .iter()
+                        .find(|o| o.target == target)
+                        .map(|o| (p, o))
+                })
+                .collect();
+            let failed: Vec<_> = outcomes.iter().filter(|(_, o)| !o.ok).collect();
+            if failed.is_empty() {
+                t.row(vec![
+                    Cell::new(target, NAME),
+                    Cell::new(format!("{} all tokens copied", g.ok), OK),
+                ]);
+            } else {
+                t.row(vec![
+                    Cell::new(target, NAME),
+                    Cell::new(format!("{} not copied", g.err), ERR),
+                ]);
+                if let Some((_, o)) = failed.first()
+                    && let Some(why) = &o.error
+                {
+                    t.note(why);
+                }
+            }
+        }
+        println!();
+        println!("{}", t.render(theme, PAD));
+    }
+
+    println!();
+    match in_force {
+        InForce::Stored { name } => callout(
+            OK,
+            g.ok,
+            &format!("'{name}' is in force here"),
+            &["`ccred switch <name>` moves to another account, here or on any machine"],
+        ),
+        _ => callout(
+            WARN,
+            g.warn,
+            "no stored token is in force here",
+            &["`ccred switch <name>` puts one in force"],
+        ),
+    }
+    if machines.is_empty() {
+        callout(
+            MUTED,
+            g.bullet,
+            "no other machines: `ccred setup --to <host>...` copies the tokens there too",
+            &[],
+        );
+    }
+    match schedule {
+        Some(ScheduleSetup::Installed { .. }) => callout(
+            OK,
+            g.ok,
+            "refresh schedule registered: you will hear a month before a token runs out",
+            &[],
+        ),
+        Some(ScheduleSetup::Failed { reason }) => callout(
+            WARN,
+            g.warn,
+            "the refresh schedule could not be registered",
+            &[reason, "`ccred schedule install` tries again"],
+        ),
+        None => {}
+    }
+    if !notices {
+        callout(
+            MUTED,
+            g.bullet,
+            "`ccred notify set <ntfy-url>` sends that reminder to your phone",
+            &[],
+        );
+    }
+    println!();
 }
 
 // --- tokens ----------------------------------------------------------------
@@ -1485,6 +1630,30 @@ fn running_note(theme: &Theme, running: &[u32]) {
         ),
         &["restart them to use the change"],
     );
+}
+
+/// `ccred switch` with a token in force: the token is what moved.
+pub fn token_switched(theme: &Theme, r: &UseReport) {
+    let g = theme.glyphs;
+    println!();
+    let head = match &r.previous {
+        InForce::Stored { name } if name == &r.name => format!("'{}' was already in force", r.name),
+        InForce::Stored { name } => format!("{name} {} {}", g.arrow, r.name),
+        _ => format!("'{}' is in force", r.name),
+    };
+    let mut body = Vec::new();
+    if let Some(account) = &r.account {
+        body.push(account.clone());
+    }
+    body.push(token_left(r.days_left));
+    body.push(
+        "a long-lived token is in force here, so `switch` switches tokens; the login is not used"
+            .to_string(),
+    );
+    let refs: Vec<&str> = body.iter().map(String::as_str).collect();
+    callout(OK, g.ok, &head, &refs);
+    running_note(theme, &r.running);
+    println!();
 }
 
 pub fn token_used(theme: &Theme, r: &UseReport) {
@@ -2180,6 +2349,12 @@ fn hint_for(e: &crate::CcredError) -> Option<&'static str> {
     use crate::CcredError as E;
     match e {
         E::ProfileNotFound(_) => Some("ccred list  shows the profiles that do exist"),
+        // Most often reached through `switch`, which with a token in force
+        // switches tokens -- and a profile of that name is no help then.
+        E::TokenNotFound(_) => Some(concat!(
+            "with a token in force, `switch` switches tokens; `ccred token list` shows ",
+            "them, `ccred token off` goes back to logins"
+        )),
         E::InvalidCredentials(_) => Some("run `claude login`, then `ccred save <name>`"),
         E::AccountMismatch { .. } => {
             Some("save this account under its own name instead of overwriting that profile")

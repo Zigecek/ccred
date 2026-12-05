@@ -176,6 +176,9 @@ pub struct AddOptions {
     pub lifetime_days: i64,
     /// Put it in force too.
     pub use_now: bool,
+    /// Put it in force only if no token is in force yet: a first setup gets
+    /// one, a renewal leaves whatever this machine was switched to.
+    pub use_if_none: bool,
     /// `--force` for the `use` part.
     pub force: bool,
 }
@@ -218,17 +221,19 @@ pub fn add(
     }
 
     let previous = tokens::load(ctx.paths(), name).ok().flatten();
-    let was_in_force = match (&previous, settings_token(ctx)) {
-        (Some(prev), Ok(Some(live))) => prev.token == live,
+    let live = settings_token(ctx);
+    let was_in_force = match (&previous, &live) {
+        (Some(prev), Ok(Some(live))) => &prev.token == live,
         _ => false,
     };
+    let nothing_in_force = matches!(live, Ok(None));
     tokens::save(ctx.paths(), name, &record)?;
 
     // Renewing the token in force is not a new decision: on macOS the
     // Keychain login went when it was first put in force, so asking for
     // `--force` again would only make a renewal fail half-done -- stored
     // here, while every session went on using the old token.
-    let used = if opts.use_now || was_in_force {
+    let used = if opts.use_now || was_in_force || (opts.use_if_none && nothing_in_force) {
         Some(use_token(ctx, name, opts.force || was_in_force)?)
     } else {
         None
@@ -294,6 +299,20 @@ pub fn use_token(ctx: &Ctx, name: &ProfileName, force: bool) -> crate::Result<Us
         previous,
         running: crate::proc::running_sessions(ctx.paths().claude_config_dir()).store,
     })
+}
+
+/// `ccred switch <name>` while a token is in force.
+///
+/// Then the login is bypassed: swapping it changes nothing anyone runs on,
+/// and the swap is refused while any session is open -- which, on a machine
+/// running agents, is always. So with a token in force `switch` means the
+/// token, and a login profile and a token that share a name are one account
+/// switched with one command.
+///
+/// No `--force` on macOS: the choice to run on a token was made when the
+/// first one was put in force, and that is when the Keychain login went.
+pub fn switch(ctx: &Ctx, name: &ProfileName) -> crate::Result<UseReport> {
+    use_token(ctx, name, true)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -368,8 +387,44 @@ impl PushReport {
 pub struct PushOptions<'a> {
     /// Put it in force on the other machine too.
     pub use_there: bool,
+    /// Put it in force there only if nothing is in force there yet.
+    pub use_if_none: bool,
     /// How to run ccred there.
     pub remote_ccred: &'a str,
+}
+
+/// The machines `setup` copies tokens to, as `setup --to` last named them.
+pub fn machines(ctx: &Ctx) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        machines: Vec<String>,
+    }
+    std::fs::read(ctx.paths().machines_file())
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<File>(&raw).ok())
+        .map(|f| f.machines)
+        .unwrap_or_default()
+}
+
+/// Remember the machines to copy tokens to, so a renewal a year from now is
+/// one command with nothing to look up.
+pub fn remember_machines(ctx: &Ctx, machines: &[String]) -> crate::Result<()> {
+    if let Some(bad) = machines
+        .iter()
+        .find(|m| m.starts_with('-') || m.trim().is_empty())
+    {
+        return Err(CcredError::UnsafeWrite(format!(
+            "'{bad}' is not a machine an ssh command can be pointed at"
+        )));
+    }
+    let path = ctx.paths().machines_file();
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({ "machines": machines })).map_err(
+        |source| CcredError::Json {
+            path: path.clone(),
+            source,
+        },
+    )?;
+    crate::atomic::write_atomic(&path, &bytes, true)
 }
 
 /// Copy a stored token to other machines over `ssh`.
@@ -390,9 +445,25 @@ pub fn push(
         path: std::path::PathBuf::from("<token>"),
         source,
     })?;
+    // An empty list means the remembered machines.
+    let remembered;
+    let targets = if targets.is_empty() {
+        remembered = machines(ctx);
+        if remembered.is_empty() {
+            return Err(CcredError::NotConfigured(
+                "no machines to copy to; name them, or let `ccred setup --to <host>...` remember them"
+                    .into(),
+            ));
+        }
+        &remembered[..]
+    } else {
+        targets
+    };
     let mut remote = format!("{} token add {} --stdin", opts.remote_ccred, name.as_str());
     if opts.use_there {
         remote.push_str(" --use");
+    } else if opts.use_if_none {
+        remote.push_str(" --use-if-none");
     }
     let outcomes = targets
         .iter()

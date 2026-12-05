@@ -520,8 +520,8 @@ fn token_findings(ctx: &Ctx) -> Vec<Finding> {
             format!("long-lived token '{}'{whose} is stored", row.name)
         };
         let renew = format!(
-            "run `claude setup-token`, then `ccred token add {}`, and `ccred token push {}` to the other machines",
-            row.name, row.name
+            "`ccred setup {}` renews it: one browser login, every machine updated",
+            row.name
         );
         out.push(match row.health {
             TokenHealth::Ok => Finding::ok(format!("{what}, {} days left", row.days_left)),

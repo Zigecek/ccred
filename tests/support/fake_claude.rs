@@ -32,6 +32,16 @@ fn main() {
     }
     let mode = std::env::var("FAKE_CLAUDE_MODE").unwrap_or_default();
 
+    // `setup-token` is interactive in the real binary; standing in for it
+    // only needs to finish, or not, the way `FAKE_CLAUDE_MODE` says.
+    if args.first().map(String::as_str) == Some("setup-token") {
+        if mode == "setup_fails" {
+            std::process::exit(1);
+        }
+        println!("Long-lived authentication token created");
+        return;
+    }
+
     let line = format!(
         "{}|config_dir={}|oauth_token_set={}\n",
         args.join(" "),

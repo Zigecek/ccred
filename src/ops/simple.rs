@@ -426,6 +426,38 @@ pub fn should_auto_schedule(
         && matches!(state, crate::schedule::State::NotInstalled)
 }
 
+/// Register the refresh schedule if there is none, for `setup`.
+///
+/// A machine running on tokens still needs a run now and then: it is what
+/// notices a token a month from running out, and what sends the notice.
+/// Reported, never fatal, for the reason `auto_schedule` gives.
+pub fn ensure_schedule(ctx: &Ctx) -> Option<ScheduleSetup> {
+    if std::env::var_os("CCRED_NO_AUTO_SCHEDULE").is_some() {
+        return None;
+    }
+    let backend = crate::schedule::detect();
+    let state = backend.status().ok()?;
+    if !matches!(state, crate::schedule::State::NotInstalled) {
+        return None;
+    }
+    let spec = match super::schedule::spec_for(ctx) {
+        Ok(spec) => spec,
+        Err(e) => {
+            return Some(ScheduleSetup::Failed {
+                reason: e.to_string(),
+            });
+        }
+    };
+    match crate::schedule::install_checked(backend.as_ref(), &spec) {
+        Ok(health) => Some(ScheduleSetup::Installed {
+            next_run: health.next_run,
+        }),
+        Err(e) => Some(ScheduleSetup::Failed {
+            reason: e.to_string(),
+        }),
+    }
+}
+
 /// Register the refresh schedule on the save that first makes it necessary.
 ///
 /// Every failure here is reported rather than returned. The credentials are

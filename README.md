@@ -34,10 +34,12 @@ token in active use, which is the part a schedule can actually influence.
 refresh token is single-use, so one login cannot be shared between machines
 either: two accounts on four machines is eight logins a month. `claude
 setup-token` prints a token that lasts a year and rotates nothing, so the
-same token works on every machine at once. `ccred token` stores it, puts it
-in force for every `claude` on the machine, copies it to your other machines
-over ssh, and warns a month before it runs out -- one login a year per
-account, total. See [Long-lived tokens](#long-lived-tokens).
+same token works on every machine at once. `ccred setup --to <host>...` does
+all of it in one command: a browser login per account, the tokens stored, one
+put in force for every `claude` on the machine, all of them copied to your
+other machines over ssh, and a schedule that warns a month before they run
+out -- one login a year per account, total. See
+[Long-lived tokens](#long-lived-tokens).
 
 ## Install
 
@@ -58,17 +60,17 @@ scheduled refresh first, so no task is left pointing at a binary that is gone.
 Every release carries one for `amd64` and `arm64`:
 
 ```sh
-curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.4.0/ccred_0.4.0_amd64.deb
-sudo apt install ./ccred_0.4.0_amd64.deb
+curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.4.1/ccred_0.4.1_amd64.deb
+sudo apt install ./ccred_0.4.1_amd64.deb
 ```
 
 `apt install` runs as root, so it is worth checking what you are handing it.
 The package carries a checksum and a provenance attestation of its own:
 
 ```sh
-curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.4.0/ccred_0.4.0_amd64.deb.sha256
-sha256sum -c ccred_0.4.0_amd64.deb.sha256
-gh attestation verify ccred_0.4.0_amd64.deb --repo Zigecek/ccred
+curl -fsSLO https://github.com/Zigecek/ccred/releases/download/v0.4.1/ccred_0.4.1_amd64.deb.sha256
+sha256sum -c ccred_0.4.1_amd64.deb.sha256
+gh attestation verify ccred_0.4.1_amd64.deb --repo Zigecek/ccred
 ```
 
 It carries no maintainer scripts on purpose: a `postinst` must not install the
@@ -101,7 +103,7 @@ That, and why Defender intermittently flags this command line, is written up in
 To read every byte before running anything:
 
 ```powershell
-$v = "0.4.0"
+$v = "0.4.1"
 $z = "ccred-x86_64-pc-windows-msvc.zip"
 irm "https://github.com/Zigecek/ccred/releases/download/v$v/$z" -OutFile $z
 (Get-FileHash $z -Algorithm SHA256).Hash    # compare against the .sha256 on the release
@@ -140,11 +142,14 @@ starts a *different* copy of `ccred` is left alone too.
 ## Usage
 
 ```
+ccred setup [<name>...] --to <host>...  everything at once: a year-long token per
+                          account, in force here and copied to the other machines
 ccred current             who is logged in, and which profile is active
 ccred list                saved profiles and how much refresh window each has
 ccred save <name>         store what is logged in: Claude Code as <name>,
                           Claude Desktop as <name>-desktop
-ccred switch <name>       make a saved profile the active account
+ccred switch <name>       make a saved profile the active account (with a token
+                          in force: the token of that name)
 ccred token add <name>    store a year-long token from `claude setup-token`
 ccred token use <name>    put it in force for every `claude` on this machine
 ccred token push <name> <host>...  copy it to other machines over ssh
@@ -259,10 +264,23 @@ be the live account.
 ### Long-lived tokens
 
 ```sh
-claude setup-token                  # opens the browser once; prints a token
-ccred token add work --use          # paste it; every `claude` here now runs on it
-ccred token push work vps nas pi    # the same token on three more machines
+ccred setup --to vps nas pi
 ```
+
+That is the whole of it. For each saved login -- or the names you give --
+it runs `claude setup-token`, a browser opens, you sign in as that account and
+paste the token it prints. Then it stores them all, puts the first in force
+here (`--use <name>` picks another), copies every token to the machines, puts
+the same one in force there wherever nothing is in force yet, and registers
+the refresh schedule if there is none. The machines are remembered: a year
+later, `ccred setup` alone renews everything, and renewing one account
+(`ccred setup work`) leaves whatever each machine was switched to alone.
+
+Switching accounts is `ccred switch <name>` as always: with a token in force
+it moves the token of that name, which is what Claude Code runs on -- the
+login is bypassed then, and swapping it would change nothing that runs.
+
+The pieces are there for scripts: `ccred token add/use/off/list/rm/push`.
 
 The token goes into `env` in Claude Code's `settings.json`
 (`CLAUDE_CODE_OAUTH_TOKEN`), which Claude Code applies to every session it
@@ -279,9 +297,9 @@ on the subscription -- the CLI, agents, `claude -p` -- works.
   --stdin` on the other machine: never on a command line, never in a
   temporary file. `--use` puts it in force there too; `--remote-ccred PATH`
   is for a machine where `ccred` is not on the PATH an ssh command gets.
-- **Renewing** is the same command again: `claude setup-token`, then `ccred
-  token add work` -- adding under the name in force puts the new token in
-  force as well -- and `ccred token push work ...`.
+- **Renewing** is `ccred setup` again. Adding a token under the name in
+  force puts the new one in force too, here and on every machine it is
+  copied to.
 - **A month before** a token runs out, `refresh` exits 4 and says so, `doctor`
   warns, and with [notices](#notices) set up, your phone does.
 - With a token in force, `refresh` leaves the logins alone (a probe would run

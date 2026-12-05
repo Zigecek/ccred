@@ -37,6 +37,27 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
     })?;
 
     match cli.command.as_ref() {
+        Some(Command::Setup {
+            names,
+            to,
+            use_name,
+            claude_path,
+            remote_ccred,
+            force,
+        }) => setup(
+            &ctx,
+            theme,
+            &SetupArgs {
+                names,
+                to,
+                use_name: use_name.as_deref(),
+                claude_path: claude_path.as_deref(),
+                remote_ccred,
+                force: *force,
+                json: cli.json,
+            },
+        ),
+
         None | Some(Command::Current) => {
             let report = simple::current(&ctx)?;
             if cli.json {
@@ -84,6 +105,17 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
         }
 
         Some(Command::Switch { name, force }) => match Handle::parse(name)? {
+            // With a token in force, the token is what runs, so it is what
+            // a switch moves. See `token_ops::switch`.
+            Handle::ClaudeCode(name) if token_ops::token_mode(&ctx) => {
+                let report = token_ops::switch(&ctx, &name)?;
+                if cli.json {
+                    print_json(&report);
+                } else {
+                    render::token_switched(theme, &report);
+                }
+                Ok(ExitCode::Ok)
+            }
             Handle::ClaudeCode(name) => {
                 let report = switch::switch(&ctx, &name, *force)?;
                 if cli.json {
@@ -234,6 +266,7 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
                 account,
                 days,
                 use_now,
+                use_if_none,
                 force,
             } => {
                 let name = validate_profile_name(name)?;
@@ -246,6 +279,7 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
                         account: account.clone(),
                         lifetime_days: *days,
                         use_now: *use_now,
+                        use_if_none: *use_if_none,
                         force: *force,
                     },
                 )?;
@@ -307,6 +341,7 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
                     targets,
                     &token_ops::PushOptions {
                         use_there: *use_there,
+                        use_if_none: false,
                         remote_ccred,
                     },
                 )?;
@@ -539,6 +574,166 @@ fn run(cli: &Cli, theme: &Theme) -> ccred::Result<ExitCode> {
             Ok(ExitCode::Usage)
         }
     }
+}
+
+struct SetupArgs<'a> {
+    names: &'a [String],
+    to: &'a [String],
+    use_name: Option<&'a str>,
+    claude_path: Option<&'a std::path::Path>,
+    remote_ccred: &'a str,
+    force: bool,
+    json: bool,
+}
+
+/// What `setup` did, for `--json`.
+#[derive(serde::Serialize)]
+struct SetupReport {
+    tokens: Vec<token_ops::AddReport>,
+    in_force: token_ops::InForce,
+    machines: Vec<token_ops::PushReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<simple::ScheduleSetup>,
+    notices: bool,
+}
+
+/// `ccred setup`: everything a person would otherwise type one by one.
+///
+/// This is the one command that talks to a person mid-way -- the browser
+/// login is theirs to do -- so it lives here rather than in `ops`, which
+/// return data and never ask.
+fn setup(ctx: &Ctx, theme: &Theme, args: &SetupArgs<'_>) -> ccred::Result<ExitCode> {
+    // Every account this machine knows, unless told which.
+    let names: Vec<ccred::validate::ProfileName> = if args.names.is_empty() {
+        ctx.repo().list()?
+    } else {
+        args.names
+            .iter()
+            .map(|n| validate_profile_name(n))
+            .collect::<ccred::Result<_>>()?
+    };
+    if names.is_empty() {
+        return Err(ccred::CcredError::NotConfigured(
+            "name the accounts to set up: `ccred setup <name>...`, one name per account".into(),
+        ));
+    }
+    let first_choice = match args.use_name {
+        Some(n) => {
+            let n = validate_profile_name(n)?;
+            if !names.contains(&n) {
+                return Err(ccred::CcredError::NotConfigured(format!(
+                    "--use {n} is not one of the accounts being set up"
+                )));
+            }
+            n
+        }
+        None => names[0].clone(),
+    };
+    if !args.to.is_empty() {
+        token_ops::remember_machines(ctx, args.to)?;
+    }
+    let machines = token_ops::machines(ctx);
+    let claude = ccred::claude_cli::ClaudeCli::discover(args.claude_path)?;
+
+    // One account at a time: the browser login is the person's to do, and
+    // which account the browser is signed in as is the one thing that can
+    // go wrong here without anything noticing.
+    let mut tokens = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let account = ctx
+            .repo()
+            .meta(name)
+            .ok()
+            .flatten()
+            .filter(|m| m.account != Default::default())
+            .map(|m| m.account.label());
+        render::setup_account(theme, i + 1, names.len(), name.as_str(), account.as_deref());
+        let status = std::process::Command::new(claude.path())
+            .arg("setup-token")
+            .status()
+            .map_err(|_| {
+                ccred::CcredError::ClaudeMissing(format!(
+                    "`{}` could not be started",
+                    claude.path().display()
+                ))
+            })?;
+        if !status.success() {
+            return Err(ccred::CcredError::NotConfigured(format!(
+                "`claude setup-token` did not finish for '{name}', so nothing was stored for it; \
+                 run `ccred setup {name}` to try again"
+            )));
+        }
+        render::token_prompt();
+        let input = read_token_line()?;
+        tokens.push(token_ops::add(
+            ctx,
+            name,
+            &input,
+            &token_ops::AddOptions {
+                account: None,
+                lifetime_days: ccred::token::LIFETIME_DAYS,
+                use_now: false,
+                // A renewal of the name in force re-applies itself inside
+                // `add`; a first setup puts the chosen one in force here.
+                use_if_none: name == &first_choice,
+                force: args.force || !cfg!(target_os = "macos"),
+            },
+        )?);
+    }
+
+    // The same choice on every other machine: in force where nothing is.
+    let mut pushed = Vec::new();
+    if !machines.is_empty() {
+        for name in &names {
+            pushed.push(token_ops::push(
+                ctx,
+                name,
+                &machines,
+                &token_ops::PushOptions {
+                    use_there: false,
+                    use_if_none: name == &first_choice,
+                    remote_ccred: args.remote_ccred,
+                },
+            )?);
+        }
+    }
+    let report = SetupReport {
+        tokens,
+        in_force: token_ops::in_force(ctx).unwrap_or(token_ops::InForce::Unknown),
+        machines: pushed,
+        schedule: simple::ensure_schedule(ctx),
+        notices: ccred::notify::load(ctx.paths()).ok().flatten().is_some(),
+    };
+    if args.json {
+        print_json(&report);
+    } else {
+        render::setup_done(
+            theme,
+            &report.tokens,
+            &report.in_force,
+            &report.machines,
+            report.schedule.as_ref(),
+            report.notices,
+        );
+    }
+    Ok(if report.machines.iter().all(|p| p.all_ok()) {
+        ExitCode::Ok
+    } else {
+        ExitCode::Internal
+    })
+}
+
+/// One line: the token `claude setup-token` printed. One line rather than
+/// all of stdin, so a script can feed `setup` one token per account.
+fn read_token_line() -> ccred::Result<zeroize::Zeroizing<String>> {
+    let mut text = zeroize::Zeroizing::new(String::new());
+    std::io::stdin()
+        .read_line(&mut text)
+        .map_err(|source| ccred::CcredError::Io {
+            path: std::path::PathBuf::from("<stdin>"),
+            source,
+        })?;
+    Ok(text)
 }
 
 /// The token, typed at a prompt or piped in.

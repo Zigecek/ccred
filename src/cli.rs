@@ -33,6 +33,7 @@ const HELP_TEMPLATE: &str = "{before-help}{name} {version}
 {all-args}{after-help}";
 
 const EXAMPLES: &str = "Examples:
+  ccred setup --to vps nas   a year-long token per account, here and on vps and nas
   ccred                      who is logged in right now
   ccred save work            store that account under a name (Desktop as work-desktop)
   ccred switch personal      make another saved profile the active one
@@ -85,6 +86,37 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// One command for everything: a year-long token per account, on every machine.
+    ///
+    /// For each account -- the names given, or every saved login -- runs
+    /// `claude setup-token` (a browser opens: sign in as that account) and
+    /// takes the token it prints. Then stores them, puts one in force here,
+    /// copies them all to the remembered machines over ssh (in force there
+    /// too, where nothing is yet), and makes sure the refresh schedule runs,
+    /// so you hear a month before they run out. Renewing a year later is the
+    /// same command.
+    #[command(display_order = 0)]
+    Setup {
+        /// The accounts, by name. Default: every saved login profile.
+        names: Vec<String>,
+        /// Machines to copy the tokens to, over ssh; remembered for next time.
+        #[arg(long, value_name = "SSH_TARGET", num_args = 1..)]
+        to: Vec<String>,
+        /// Which one to put in force where nothing is yet. Default: the first.
+        #[arg(long = "use", value_name = "NAME")]
+        use_name: Option<String>,
+        /// Path to the claude binary, when it is not on PATH.
+        #[arg(long, value_name = "PATH")]
+        claude_path: Option<std::path::PathBuf>,
+        /// How to run ccred on the other machines.
+        #[arg(long, value_name = "COMMAND", default_value = "ccred")]
+        remote_ccred: String,
+        /// On macOS: accept that Claude Code removes the Keychain login when
+        /// a token is set.
+        #[arg(long, short)]
+        force: bool,
+    },
+
     /// Show which account is logged in and which profile is active.
     #[command(display_order = 1)]
     Current,
@@ -117,7 +149,8 @@ pub enum Command {
     /// `ccred switch work` moves Claude Code -- the terminal, the VS Code
     /// extension -- and `ccred switch work-desktop` moves Claude Desktop,
     /// which has to be closed for it. The two log in separately and can be
-    /// on different accounts.
+    /// on different accounts. With a long-lived token in force, `switch`
+    /// moves the token of that name instead: that is what Claude Code runs on.
     #[command(display_order = 4)]
     Switch {
         /// The profile to make active.
@@ -322,6 +355,9 @@ pub enum TokenAction {
         /// Put it in force right away.
         #[arg(long = "use")]
         use_now: bool,
+        /// Put it in force only if no token is in force here yet.
+        #[arg(long, conflicts_with = "use_now")]
+        use_if_none: bool,
         /// With --use on macOS: accept that Claude Code removes the Keychain
         /// login when a token is set.
         #[arg(long, short)]
@@ -358,8 +394,9 @@ pub enum TokenAction {
     Push {
         /// The token to copy.
         name: String,
-        /// Where to: a Host from ~/.ssh/config, or user@host.
-        #[arg(required = true, value_name = "SSH_TARGET")]
+        /// Where to: a Host from ~/.ssh/config, or user@host. Default: the
+        /// machines `setup --to` remembered.
+        #[arg(value_name = "SSH_TARGET")]
         targets: Vec<String>,
         /// Put it in force there too.
         #[arg(long = "use")]
@@ -491,8 +528,17 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // A push to nowhere is a usage error, not a silent no-op.
-        assert!(Cli::try_parse_from(["ccred", "token", "push", "karel"]).is_err());
+        // No targets means the remembered machines, which the push itself
+        // refuses when there are none -- not a parse error.
+        assert!(Cli::try_parse_from(["ccred", "token", "push", "karel"]).is_ok());
+        let cli = Cli::try_parse_from(["ccred", "setup", "--to", "a", "b"]).expect("must parse");
+        match cli.command {
+            Some(Command::Setup { names, to, .. }) => {
+                assert!(names.is_empty(), "every saved login, by default");
+                assert_eq!(to, ["a", "b"]);
+            }
+            other => panic!("{other:?}"),
+        }
         // Nor is a lifetime of zero days a token.
         assert!(Cli::try_parse_from(["ccred", "token", "add", "k", "--days", "0"]).is_err());
     }

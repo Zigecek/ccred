@@ -144,6 +144,15 @@ impl Sandbox {
 
     /// `run`, with `input` on stdin -- how a token is handed over.
     fn run_stdin(&self, args: &[&str], input: &str) -> (String, String, i32) {
+        self.run_stdin_env(args, input, &[])
+    }
+
+    fn run_stdin_env(
+        &self,
+        args: &[&str],
+        input: &str,
+        env: &[(&str, &str)],
+    ) -> (String, String, i32) {
         use std::io::Write;
         let mut child = Command::cargo_bin("ccred")
             .unwrap()
@@ -159,6 +168,7 @@ impl Sandbox {
             .env("NO_COLOR", "1")
             .env("CCRED_UNICODE", "0")
             .env("CCRED_NO_AUTO_SCHEDULE", "1")
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1477,6 +1487,7 @@ fn the_commands_are_listed_in_the_order_they_are_used() {
     assert_eq!(
         listed,
         vec![
+            "setup",
             "current",
             "list",
             "save",
@@ -4905,7 +4916,7 @@ fn a_token_running_out_makes_refresh_ask_for_a_person() {
     let (out, err, code) = sb.run(&["refresh"]);
     assert_eq!(code, 4, "{out}{err}");
     assert!(flat(&out).contains("logins were left alone"), "{out}");
-    assert!(flat(&out).contains("claude setup-token"), "{out}");
+    assert!(flat(&out).contains("ccred setup work"), "{out}");
 
     let (out, _, code) = sb.run(&["doctor"]);
     assert!(flat(&out).contains("runs out in"), "{out}");
@@ -5060,4 +5071,163 @@ fn on_macos_renewing_the_token_in_force_needs_no_force() {
         sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
         renewed.as_str()
     );
+}
+
+/// With a token in force the token is what runs, so it is what `switch`
+/// moves: one command per account, whichever way the machine logs in. The
+/// login is left alone -- swapping it would change nothing that runs, and
+/// would be refused while any session is open.
+#[test]
+fn with_a_token_in_force_switch_moves_the_token() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    let other = LONG_LIVED.replace("CCCCCCCC", "FFFFFFFF");
+    sb.run_stdin(&["token", "add", "home", "--stdin"], &other);
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    );
+    let login = std::fs::read(sb.path().join(".claude/.credentials.json")).unwrap();
+
+    let (out, err, code) = sb.run(&["switch", "home"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(flat(&out).contains("work -> home"), "{out}");
+    assert_eq!(
+        sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        other.as_str()
+    );
+    assert_eq!(
+        std::fs::read(sb.path().join(".claude/.credentials.json")).unwrap(),
+        login,
+        "the login must not have been touched"
+    );
+
+    let (out, _, code) = sb.run(&["switch", "work", "--json"]);
+    assert_eq!(code, 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["name"], "work");
+    assert!(!out.contains("SENTINELLONGLIVED"), "{out}");
+}
+
+/// A profile of the name is no help while a token is in force: the switch
+/// would change nothing that runs. Said, with the way out, and nothing moved.
+#[test]
+fn with_a_token_in_force_switch_to_a_name_with_no_token_is_refused() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    sb.login_b();
+    sb.run(&["save", "personal"]);
+    sb.run_stdin(
+        &["token", "add", "work", "--stdin", "--use", "--force"],
+        LONG_LIVED,
+    );
+    let (_, err, code) = sb.run(&["switch", "work"]);
+    assert_eq!(code, 0, "{err}");
+
+    let (_, err, code) = sb.run(&["switch", "personal"]);
+    assert_eq!(code, 3, "{err}");
+    assert!(flat(&err).contains("token off"), "{err}");
+    assert_eq!(
+        sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        LONG_LIVED
+    );
+}
+
+// --- setup: everything in one command ---------------------------------------
+
+/// The whole first-time setup: every saved login gets a token, read one
+/// line per account, and the first is put in force.
+#[test]
+fn setup_takes_a_token_for_every_saved_login_and_puts_the_first_in_force() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    sb.login_b();
+    sb.run(&["save", "personal"]);
+    let second = LONG_LIVED.replace("CCCCCCCC", "GGGGGGGG");
+    let exe = fake_claude().to_string_lossy().to_string();
+
+    let (out, err, code) = sb.run_stdin(
+        &["setup", "--claude-path", &exe],
+        &format!("{LONG_LIVED}\n{second}\n"),
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    // In the order `list` has them, which is by name.
+    assert!(flat(&out).contains("Account 1 of 2: personal"), "{out}");
+    assert!(flat(&out).contains("Account 2 of 2: work"), "{out}");
+    assert!(
+        flat(&out).contains("sign in to claude.ai as bob@example.com"),
+        "{out}"
+    );
+    assert!(flat(&out).contains("'personal' is in force here"), "{out}");
+    assert_eq!(
+        sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        LONG_LIVED
+    );
+    for text in [&out, &err] {
+        assert!(
+            !text.contains("SENTINELLONGLIVED"),
+            "the token leaked: {text}"
+        );
+    }
+    let (out, _, _) = sb.run(&["token", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed["rows"].as_array().unwrap().len(), 2, "{out}");
+}
+
+/// A year later, renewing one account must not move what is in force.
+#[test]
+fn setup_for_one_account_leaves_what_is_in_force_alone() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    sb.login_b();
+    sb.run(&["save", "personal"]);
+    let exe = fake_claude().to_string_lossy().to_string();
+    let second = LONG_LIVED.replace("CCCCCCCC", "GGGGGGGG");
+    sb.run_stdin(
+        &["setup", "--claude-path", &exe],
+        &format!("{LONG_LIVED}\n{second}\n"),
+    );
+
+    let renewed = LONG_LIVED.replace("CCCCCCCC", "HHHHHHHH");
+    let (out, err, code) = sb.run_stdin(&["setup", "work", "--claude-path", &exe], &renewed);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(
+        sb.settings().unwrap()["env"]["CLAUDE_CODE_OAUTH_TOKEN"],
+        LONG_LIVED,
+        "renewing 'work' moved what was in force"
+    );
+}
+
+/// A browser login that was abandoned stores nothing.
+#[test]
+fn setup_stores_nothing_when_the_login_is_not_finished() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    let exe = fake_claude().to_string_lossy().to_string();
+    let (out, err, code) = sb.run_stdin_env(
+        &["setup", "--claude-path", &exe],
+        LONG_LIVED,
+        &[("FAKE_CLAUDE_MODE", "setup_fails")],
+    );
+    assert_eq!(code, 8, "{out}{err}");
+    assert!(flat(&err).contains("did not finish"), "{err}");
+    let (out, _, _) = sb.run(&["token", "list"]);
+    assert!(flat(&out).contains("no long-lived tokens"), "{out}");
+}
+
+#[test]
+fn setup_with_nothing_to_set_up_says_how_to_name_accounts() {
+    let sb = Sandbox::new();
+    let (_, err, code) = sb.run(&["setup"]);
+    assert_eq!(code, 8, "{err}");
+    assert!(flat(&err).contains("ccred setup <name>"), "{err}");
+}
+
+#[test]
+fn setup_refuses_a_machine_that_looks_like_an_option() {
+    let sb = Sandbox::new();
+    sb.run(&["save", "work"]);
+    let (_, err, code) = sb.run(&["setup", "--to", "-oProxyCommand=x"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(!sb.path().join(".ccred/machines.json").exists());
 }
